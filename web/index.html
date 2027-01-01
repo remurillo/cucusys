@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <base href="$FLUTTER_BASE_HREF">
+  <meta charset="UTF-8">
+  <meta content="IE=Edge" http-equiv="X-UA-Compatible">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="CucuSys Web — Consola NOC remota para cucusys-server">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <title>CucuSys Web · Consola NOC</title>
+  <link rel="manifest" href="manifest.json">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #060A13;
+      color: #E2E8F0;
+      font-family: system-ui, -apple-system, sans-serif;
+      height: 100%;
+    }
+    .boot-loader {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      flex-direction: column;
+      gap: 12px;
+      color: #94A3B8;
+      font-size: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div id="boot-loader" class="boot-loader">
+    <div>Cargando CucuSys Web…</div>
+  </div>
+  <script src="flutter_bootstrap.js" async></script>
+</body>
+</html>

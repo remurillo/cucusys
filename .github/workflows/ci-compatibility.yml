@@ -1,0 +1,144 @@
+name: CI & Linux Compatibility
+
+on:
+  schedule:
+    # Cada lunes a las 06:30 UTC verifica tests Flutter y compatibilidad del paquete .deb en distros Linux
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  flutter-tests:
+    name: Flutter Analyze & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n install.sh
+          bash -n packaging/build_deb.sh
+          bash -n packaging/build_server_deb.sh
+          bash -n packaging/cucusys-web-domain-helper.sh
+          bash -n scripts/test-linux-pkg.sh
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Analyze & test CucuSys
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+
+  build-linux-packages:
+    name: Build Linux .deb (Desktop + Server & Web)
+    needs: flutter-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Linux Flutter build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Desktop and Server+Web .deb packages
+        run: |
+          flutter pub get
+          flutter build linux --release
+          chmod +x packaging/build_deb.sh packaging/build_server_deb.sh
+          ./packaging/build_deb.sh
+          ./packaging/build_server_deb.sh --with-web
+          ls -lh dist/cucusys_*.deb dist/cucusys-server_*.deb
+
+      - name: Upload Linux .deb packages for distro matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: cucusys-linux-debs
+          path: |
+            dist/cucusys_*.deb
+            dist/cucusys-server_*.deb
+          if-no-files-found: error
+          retention-days: 1
+
+  linux-distro-matrix:
+    name: Install Check (${{ matrix.label }})
+    needs: build-linux-packages
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.canary }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Debian 13 (Trixie)
+            image: debian:13
+            canary: false
+          - label: Ubuntu 24.04 LTS (Noble)
+            image: ubuntu:24.04
+            canary: false
+          - label: Ubuntu 26.04 LTS (Resolute)
+            image: ubuntu:26.04
+            canary: false
+          - label: Debian Testing (Canary)
+            image: debian:testing
+            canary: true
+
+    container:
+      image: ${{ matrix.image }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download built .deb packages
+        uses: actions/download-artifact@v4
+        with:
+          name: cucusys-linux-debs
+          path: /tmp/cucusys-pkgs
+
+      - name: Verify Desktop .deb installation and runtime libraries
+        env:
+          DISTRO_LABEL: ${{ matrix.label }}
+        run: |
+          PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys_*.deb' | head -n 1)"
+          test -n "${PKG}"
+          bash ./scripts/test-linux-pkg.sh "${PKG}"
+
+      - name: Verify Server+Web .deb installation, sudoers and CLI
+        run: |
+          SRV_PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys-server_*.deb' | head -n 1)"
+          test -n "${SRV_PKG}"
+          DEBIAN_FRONTEND=noninteractive CUCUSYS_SKIP_AUTO_INIT=1 apt-get install -y -qq "${SRV_PKG}"
+          test -x /usr/bin/cucusys-server
+          test -x /usr/lib/cucusys-server/cucusys-web-domain-helper
+          test -f /usr/share/cucusys-server/web/index.html
+          test -f /lib/systemd/system/cucusys-server.service
+          if ldd /usr/bin/cucusys-server | grep -q 'not found'; then
+            echo "Missing shared library for cucusys-server:"
+            ldd /usr/bin/cucusys-server
+            exit 1
+          fi
+          if command -v visudo >/dev/null 2>&1; then
+            visudo -cf /etc/sudoers.d/cucusys-server
+          fi
+          cucusys-server init --data-dir /tmp/ci-cucusys-server --no-env-file
+          cucusys-server token list --data-dir /tmp/ci-cucusys-server | grep -q 'admin'
+          rm -rf /tmp/ci-cucusys-server

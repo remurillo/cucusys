@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# CucuSys — Validación de instalación y compatibilidad multi-distro (.deb)
+# Verifica dependencias de APT, librerías compartidas (ldd), binario,
+# lanzador .desktop, iconos y licencia GPLv3.
+set -euo pipefail
+
+PKG_PATH="${1:-}"
+DISTRO_LABEL="${DISTRO_LABEL:-$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo "Linux")}"
+
+if [[ -z "${PKG_PATH}" || ! -f "${PKG_PATH}" ]]; then
+  echo "Uso: $0 <ruta-al-paquete.deb>" >&2
+  exit 1
+fi
+
+FAILURES=0
+SUMMARY_ROWS=()
+
+log_step() {
+  printf '\n=== %s ===\n' "$1"
+}
+
+record_check() {
+  local name="$1"
+  local status="$2"
+  local detail="${3:-}"
+  SUMMARY_ROWS+=("| ${DISTRO_LABEL} | ${name} | ${status} | ${detail} |")
+  if [[ "${status}" != "PASS" ]]; then
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+log_step "1. Instalando paquete $(basename "${PKG_PATH}") en ${DISTRO_LABEL}"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends desktop-file-utils >/dev/null
+if apt-get install -y "${PKG_PATH}"; then
+  record_check "Instalación APT (.deb)" "PASS" "$(basename "${PKG_PATH}")"
+else
+  record_check "Instalación APT (.deb)" "FAIL" "Error resolviendo dependencias"
+fi
+
+log_step "2. Verificando binario, enlace y librerías compartidas (ldd)"
+if [[ -x /opt/cucusys/cucusys && -L /usr/bin/cucusys ]]; then
+  record_check "Binario y enlace" "PASS" "/usr/bin/cucusys -> /opt/cucusys/cucusys"
+else
+  record_check "Binario y enlace" "FAIL" "Falta /opt/cucusys/cucusys o /usr/bin/cucusys"
+fi
+
+MISSING_LIBS=""
+while IFS= read -r target; do
+  [[ -f "${target}" ]] || continue
+  [[ "$(basename "${target}")" == "libdartjni.so" ]] && continue
+  LDD_OUT="$(LD_LIBRARY_PATH="/opt/cucusys/lib:${LD_LIBRARY_PATH:-}" ldd "${target}" 2>&1 || true)"
+  if grep -q "not found" <<< "${LDD_OUT}"; then
+    MISSING_LIBS+="${target}: $(grep "not found" <<< "${LDD_OUT}" | tr '\n' '; ') "
+  fi
+done < <(printf '%s\n' /opt/cucusys/cucusys; find /opt/cucusys/lib -maxdepth 1 -name '*.so*' 2>/dev/null)
+
+if [[ -z "${MISSING_LIBS}" ]]; then
+  GLIBC_VER="$(ldd --version 2>/dev/null | head -n 1 || echo glibc)"
+  echo "ldd: todas las librerías resueltas (${GLIBC_VER})"
+  record_check "Librerías compartidas (ldd)" "PASS" "${GLIBC_VER}"
+else
+  echo "Librerías faltantes:"
+  echo "${MISSING_LIBS}"
+  record_check "Librerías compartidas (ldd)" "FAIL" "$(echo "${MISSING_LIBS}" | cut -c1-160 | tr '|' '/')"
+fi
+
+log_step "3. Verificando .desktop, iconos y licencia"
+DESK_FILE="/usr/share/applications/cucusys.desktop"
+if [[ -f "${DESK_FILE}" ]] && desktop-file-validate "${DESK_FILE}"; then
+  record_check "Archivo .desktop" "PASS" "desktop-file-validate OK"
+else
+  record_check "Archivo .desktop" "FAIL" "inválido o ausente"
+fi
+
+ICON_OK=1
+for sz in 48 64 128 256 512; do
+  f="/usr/share/icons/hicolor/${sz}x${sz}/apps/cucusys.png"
+  if [[ ! -f "${f}" ]]; then
+    echo "Falta icono: ${f}"
+    ICON_OK=0
+  fi
+done
+if (( ICON_OK == 1 )); then
+  record_check "Iconos de aplicación" "PASS" "48/64/128/256/512px OK"
+else
+  record_check "Iconos de aplicación" "FAIL" "faltan iconos en /usr/share/icons"
+fi
+
+# Los contenedores oficiales de Ubuntu/Debian excluyen /usr/share/doc (nodocs),
+# así que verificamos LICENSE directamente en el índice del paquete .deb.
+PKG_FILES="$(dpkg-deb -c "${PKG_PATH}")"
+if grep -q 'usr/share/doc/cucusys/LICENSE' <<< "${PKG_FILES}"; then
+  record_check "Licencia GPLv3" "PASS" "usr/share/doc/cucusys/LICENSE presente en el paquete"
+else
+  echo "Falta /usr/share/doc/cucusys/LICENSE dentro del paquete"
+  record_check "Licencia GPLv3" "FAIL" "falta LICENSE en el paquete"
+fi
+
+log_step "Resumen de compatibilidad (${DISTRO_LABEL})"
+{
+  echo "| Distro | Comprobación | Estado | Detalle |"
+  echo "|--------|--------------|--------|---------|"
+  for row in "${SUMMARY_ROWS[@]}"; do
+    echo "${row}"
+  done
+} | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+if (( FAILURES > 0 )); then
+  echo "Se detectaron ${FAILURES} fallos en ${DISTRO_LABEL}." >&2
+  exit 1
+fi
+echo "Todas las comprobaciones pasaron en ${DISTRO_LABEL}."
