@@ -17,7 +17,6 @@ import 'package:cucusys/core/server_http_api.dart';
 import 'package:cucusys/core/web_access_manager.dart';
 import 'package:cucusys/models/alert_models.dart';
 import 'package:cucusys/models/app_mode_models.dart';
-import 'package:cucusys/models/monitoring_models.dart';
 import 'package:cucusys/models/notification_models.dart';
 import 'package:cucusys/models/server_profile.dart';
 import 'package:cucusys/services/health_check_service.dart';
