@@ -11,6 +11,9 @@ class HealthCheckService {
 
   final HttpClient Function()? httpClientFactory;
 
+  static const int _maxConcurrentChecks = 6;
+  static const int _maxDrainBytes = 64 * 1024;
+
   Future<List<HealthCheckResult>> runAll(
     ServerProfile server,
     List<HealthCheckRule> rules, {
@@ -19,15 +22,69 @@ class HealthCheckService {
     final active =
         rules.where((r) => r.enabled && r.target.trim().isNotEmpty).toList();
     if (active.isEmpty) return const [];
-    return Future.wait(
-      active.map(
-        (r) => runSingle(
-          server,
-          r,
-          fromTemplate: templateRuleIds.contains(r.id),
+    final results = <HealthCheckResult>[];
+    for (var i = 0; i < active.length; i += _maxConcurrentChecks) {
+      final batch = active.sublist(
+        i,
+        (i + _maxConcurrentChecks) > active.length
+            ? active.length
+            : i + _maxConcurrentChecks,
+      );
+      final batchResults = await Future.wait(
+        batch.map(
+          (r) => runSingle(
+            server,
+            r,
+            fromTemplate: templateRuleIds.contains(r.id),
+          ),
         ),
-      ),
+      );
+      results.addAll(batchResults);
+    }
+    return results;
+  }
+
+  /// Drena hasta [maxBytes] del cuerpo HTTP y cancela la suscripción para evitar
+  /// descargar streams infinitos o archivos grandes durante un healthcheck.
+  Future<void> _drainBounded(
+    HttpClientResponse res, {
+    required Duration timeout,
+  }) async {
+    final completer = Completer<void>();
+    var received = 0;
+    late final StreamSubscription<List<int>> sub;
+    sub = res.listen(
+      (chunk) {
+        received += chunk.length;
+        if (received >= _maxDrainBytes && !completer.isCompleted) {
+          unawaited(sub.cancel());
+          completer.complete();
+        }
+      },
+      onDone: () {
+        if (!completer.isCompleted) completer.complete();
+      },
+      onError: (Object err, StackTrace st) {
+        if (!completer.isCompleted) completer.completeError(err, st);
+      },
+      cancelOnError: true,
     );
+    try {
+      await completer.future.timeout(timeout);
+    } on TimeoutException {
+      unawaited(sub.cancel());
+      rethrow;
+    }
+  }
+
+  static int computeTlsDaysRemaining(DateTime expiry, DateTime now) {
+    final diff = expiry.difference(now);
+    if (diff.isNegative) {
+      // Ya caducado: siempre devolver <= -1 (evita que -5h se trunque a 0)
+      return diff.inDays < 0 ? diff.inDays : -1;
+    }
+    // Aún vigente pero <24h -> devolver 1d para no etiquetarlo falsamente como caducado
+    return diff.inDays == 0 ? 1 : diff.inDays;
   }
 
   Future<HealthCheckResult> runSingle(
@@ -80,7 +137,16 @@ class HealthCheckService {
 
     final client = httpClientFactory?.call() ?? HttpClient();
     final timeout = Duration(seconds: rule.timeoutSeconds);
+    final deadline = DateTime.now().add(timeout);
     client.connectionTimeout = timeout;
+
+    Duration remaining() {
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) {
+        throw TimeoutException('Timeout tras ${rule.timeoutSeconds}s', timeout);
+      }
+      return left;
+    }
 
     X509Certificate? badCert;
     client.badCertificateCallback = (cert, host, port) {
@@ -93,18 +159,28 @@ class HealthCheckService {
       Uri currentUri = uri;
       int redirects = 0;
       late HttpClientResponse finalRes;
+      X509Certificate? earliestCert;
+
+      void trackCert(X509Certificate? cert) {
+        if (cert == null) return;
+        if (earliestCert == null ||
+            cert.endValidity.isBefore(earliestCert!.endValidity)) {
+          earliestCert = cert;
+        }
+      }
 
       while (true) {
-        final req = await client.getUrl(currentUri).timeout(timeout);
+        final req = await client.getUrl(currentUri).timeout(remaining());
         req.followRedirects = false;
         req.headers.set(HttpHeaders.userAgentHeader, 'CucuSys-HealthCheck/2.0');
-        final res = await req.close().timeout(timeout);
+        final res = await req.close().timeout(remaining());
+        trackCert(res.certificate);
 
         final isRedirect = const {301, 302, 303, 307, 308}.contains(res.statusCode);
         final location = res.headers.value(HttpHeaders.locationHeader);
 
         if (rule.followRedirects && isRedirect && location != null && location.trim().isNotEmpty) {
-          await res.drain<void>().timeout(timeout);
+          await _drainBounded(res, timeout: remaining());
           redirects++;
           if (redirects > maxRedirects) {
             sw.stop();
@@ -125,19 +201,19 @@ class HealthCheckService {
           continue;
         }
 
-        // Consumir/drenar cuerpo para comprobar que la respuesta completa correctamente
-        await res.drain<void>().timeout(timeout);
+        // Consumir hasta 64 KB para comprobar que la respuesta completa correctamente
+        await _drainBounded(res, timeout: remaining());
         finalRes = res;
         break;
       }
       sw.stop();
 
-      final cert = finalRes.certificate;
+      final cert = earliestCert ?? finalRes.certificate;
       int? tlsDays;
       DateTime? tlsExpiry;
       if (cert != null) {
         tlsExpiry = cert.endValidity;
-        tlsDays = tlsExpiry.difference(now).inDays;
+        tlsDays = computeTlsDaysRemaining(tlsExpiry, now);
       }
 
       final status = evaluateHttpOutcome(
@@ -166,7 +242,7 @@ class HealthCheckService {
       String msg = 'Error TLS: ${e.message}';
       if (badCert != null) {
         tlsExpiry = badCert!.endValidity;
-        tlsDays = tlsExpiry.difference(now).inDays;
+        tlsDays = computeTlsDaysRemaining(tlsExpiry, now);
         if (tlsDays <= 0) {
           msg = 'Certificado TLS caducado (${badCert!.subject})';
         } else {

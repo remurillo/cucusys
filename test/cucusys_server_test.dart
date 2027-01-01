@@ -15,9 +15,13 @@ import 'package:cucusys/core/server_cli.dart';
 import 'package:cucusys/core/server_engine.dart';
 import 'package:cucusys/core/server_http_api.dart';
 import 'package:cucusys/core/web_access_manager.dart';
+import 'package:cucusys/models/alert_models.dart';
 import 'package:cucusys/models/app_mode_models.dart';
+import 'package:cucusys/models/monitoring_models.dart';
 import 'package:cucusys/models/notification_models.dart';
 import 'package:cucusys/models/server_profile.dart';
+import 'package:cucusys/services/health_check_service.dart';
+import 'package:cucusys/services/notification_dispatcher_service.dart';
 import 'package:cucusys/services/remote_server_probe_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -1305,7 +1309,11 @@ Status for the jail: nginx-botsearch
         installScript,
         contains('[nginx-bad-request]\nenabled = true\nport = http,https\nlogpath = /var/log/nginx/access.log\nmaxretry = 4\nfindtime = 24h'),
       );
-      expect(installScript, contains('maxretry = 5\nfindtime = 1h\nbantime = 2h'));
+      expect(installScript, contains('maxretry = 5\nfindtime = 24h\nbantime = 2h'));
+      final sshRec = Fail2BanInstallerScript.recommendedProfileForJail('sshd')!;
+      expect(sshRec.maxretry, 5);
+      expect(sshRec.findtime, '24h');
+      expect(sshRec.warnLongWindow, isFalse);
       final botRec = Fail2BanInstallerScript.recommendedProfileForJail('nginx-botsearch')!;
       expect(botRec.maxretry, 3);
       expect(botRec.findtime, '24h');
@@ -1314,7 +1322,7 @@ Status for the jail: nginx-botsearch
       expect(authRec.findtime, '10m');
       expect(authRec.warnLongWindow, isTrue);
 
-      // Umbrales sin falsos CRITICAL + rate-limit nunca CRITICAL
+      // Umbrales sin falsos positivos por goteos lentos + rate-limit nunca CRITICAL
       const mildAttacker = UnbannedAttacker(
         ip: '198.51.100.11',
         jail: 'sshd',
@@ -1324,6 +1332,39 @@ Status for the jail: nginx-botsearch
       );
       expect(mildAttacker.isActionableThreat, isFalse);
       expect(mildAttacker.isSevereThreat, isFalse);
+
+      // Goteo lento (~1 intento/hora durante 10h) no debe disparar alerta ruidosa
+      const slowDripAttacker = UnbannedAttacker(
+        ip: '37.19.211.100',
+        jail: 'sshd',
+        attempts: 10,
+        lastSeen: '2027-01-01 21:11:43',
+        recentHourAttempts: 1,
+      );
+      expect(slowDripAttacker.isActionableThreat, isFalse);
+      expect(slowDripAttacker.isSevereThreat, isFalse);
+
+      // Goteo lento muy persistente (>=20 en 24h) sí avisa como WARNING, nunca CRITICAL
+      const persistentSlowDrip = UnbannedAttacker(
+        ip: '37.19.211.100',
+        jail: 'sshd',
+        attempts: 20,
+        lastSeen: '2027-01-01 21:11:43',
+        recentHourAttempts: 1,
+      );
+      expect(persistentSlowDrip.isActionableThreat, isTrue);
+      expect(persistentSlowDrip.isSevereThreat, isFalse);
+
+      // Ráfaga sostenida activa sí marca CRITICAL
+      const activeBurst = UnbannedAttacker(
+        ip: '198.51.100.77',
+        jail: 'sshd',
+        attempts: 15,
+        lastSeen: '2027-01-01 21:11:43',
+        recentHourAttempts: 5,
+      );
+      expect(activeBurst.isActionableThreat, isTrue);
+      expect(activeBurst.isSevereThreat, isTrue);
 
       const rateLimitHeavy = UnbannedAttacker(
         ip: '80.29.160.220',
@@ -1566,6 +1607,235 @@ permitrootlogin prohibit-password
 ''');
       expect(withLibwrap.health, ModuleHealth.warning);
       expect(withLibwrap.alerts.any((a) => a.key == 'hosts_deny_empty'), isTrue);
+    });
+
+    test('API Web: redactSecrets=1 oculta secretos, revocar token cierra WS, 413 >1MiB y 404 en assets faltantes', () async {
+      final dir = await Directory.systemTemp.createTemp('cucusys_web_hardening_');
+      final webDir = Directory('${dir.path}/web')..createSync();
+      File('${webDir.path}/index.html').writeAsStringSync('<html>ok</html>');
+      File('${webDir.path}/main.dart.js').writeAsStringSync('console.log(1);');
+      addTearDown(() => dir.delete(recursive: true));
+
+      final engine = CucuSysServerEngine(dataDirectory: dir.path);
+      await engine.initialize();
+      final adminCreated = await engine.createToken(
+        name: 'admin-main',
+        role: RemoteServerRole.admin,
+      );
+      final tempCreated = await engine.createToken(
+        name: 'admin-temp',
+        role: RemoteServerRole.admin,
+      );
+      await engine.addServer(
+        const ServerProfile(
+          id: 'srv-sec',
+          name: 'SecretSrv',
+          host: '198.51.100.10',
+          username: 'root',
+          authMethod: AuthMethod.password,
+          password: 'ultra-secret-password',
+        ),
+      );
+
+      final api = CucuSysServerHttpApi(
+        engine: engine,
+        host: '127.0.0.1',
+        port: 0,
+        webDirectory: webDir.path,
+      );
+      await api.start();
+      addTearDown(() async {
+        await api.stop();
+        await engine.dispose();
+      });
+
+      final baseUrl = 'http://127.0.0.1:${api.boundPort}';
+
+      // 1. redactSecrets=1 en /api/v1/state no expone contraseñas aunque sea admin
+      final redacted = await _httpJson(
+        'GET',
+        '$baseUrl/api/v1/state?redactSecrets=1',
+        token: adminCreated.$2,
+      );
+      expect(redacted.status, HttpStatus.ok);
+      final srvList = redacted.json['servers'] as List<dynamic>;
+      final srv0 = srvList.first as Map<String, dynamic>;
+      expect(srv0.containsKey('password'), isFalse);
+
+      // 2. Revocar un token cierra inmediatamente su WebSocket activo
+      final ws = await WebSocket.connect(
+        'ws://127.0.0.1:${api.boundPort}/api/v1/ws?token=${tempCreated.$2}',
+      );
+      final wsClosed = Completer<int?>();
+      ws.listen(
+        (_) {},
+        onDone: () {
+          if (!wsClosed.isCompleted) wsClosed.complete(ws.closeCode);
+        },
+      );
+      expect(api.connectedWebSockets, 1);
+
+      final revRes = await _httpJson(
+        'DELETE',
+        '$baseUrl/api/v1/tokens/${tempCreated.$1.id}',
+        token: adminCreated.$2,
+      );
+      expect(revRes.status, HttpStatus.ok);
+      final closeCode = await wsClosed.future.timeout(const Duration(seconds: 3));
+      expect(closeCode, 4001);
+
+      // 3. Cuerpo JSON > 1 MiB devuelve 413 Payload Too Large
+      final bigClient = HttpClient();
+      try {
+        final req = await bigClient.postUrl(Uri.parse('$baseUrl/api/v1/refresh'));
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${adminCreated.$2}');
+        req.headers.contentType = ContentType.json;
+        req.write('{"pad":"${'A' * (1024 * 1024 + 64)}"}');
+        final res = await req.close();
+        await res.drain<void>();
+        expect(res.statusCode, HttpStatus.requestEntityTooLarge);
+      } finally {
+        bigClient.close(force: true);
+      }
+
+      // 4. Asset .js inexistente devuelve 404 (no index.html 200) y main.dart.js lleva no-cache
+      final staticClient = HttpClient();
+      try {
+        final missingReq = await staticClient.getUrl(Uri.parse('$baseUrl/missing.js'));
+        final missingRes = await missingReq.close();
+        await missingRes.drain<void>();
+        expect(missingRes.statusCode, HttpStatus.notFound);
+
+        final jsReq = await staticClient.getUrl(Uri.parse('$baseUrl/main.dart.js'));
+        final jsRes = await jsReq.close();
+        await jsRes.drain<void>();
+        expect(jsRes.statusCode, HttpStatus.ok);
+        expect(jsRes.headers.value('cache-control'), contains('no-cache'));
+      } finally {
+        staticClient.close(force: true);
+      }
+    });
+
+    test('ExposedPortsInspector ignora interfaces privadas LAN/VPN/Docker, LetsEncrypt parsea OSSL y HealthCheckService calcula TLS sin truncar', () {
+      // ExposedPortsInspector: 10.x, 192.168.x, 172.17.x, 100.64.x no son públicos; 0.0.0.0 sí
+      final portsRes = ExposedPortsInspector.parseOutput('''
+===PORTS===
+tcp LISTEN 0 511 10.8.0.1:6379 0.0.0.0:* users:(("redis-server",pid=1,fd=6))
+tcp LISTEN 0 511 192.168.1.20:3306 0.0.0.0:* users:(("mariadbd",pid=2,fd=6))
+tcp LISTEN 0 511 172.17.0.1:5432 0.0.0.0:* users:(("postgres",pid=3,fd=6))
+tcp LISTEN 0 511 100.64.0.5:2375 0.0.0.0:* users:(("dockerd",pid=4,fd=6))
+tcp LISTEN 0 511 0.0.0.0:443 0.0.0.0:* users:(("nginx",pid=5,fd=6))
+===END===
+''');
+      final portsData = portsRes.data as ExposedPortsData;
+      expect(portsRes.health, ModuleHealth.healthy);
+      expect(portsRes.alerts, isEmpty);
+      expect(portsData.publicPorts.map((e) => e.port).toList(), [443]);
+      expect(portsData.localPorts.length, 4);
+
+      // LetsEncryptInspector: fallback OpenSSL + etiqueta CADUCADO
+      final leRes = LetsEncryptInspector.parseOutput('''
+FOUND:1
+CERTBOT:0
+TIMER:active
+===OPENSSL_CERTS===
+OSSL|example.com|Jan  1 00:00:00 2026 GMT|-3|0|example.com www.example.com
+OSSL|ok.example.com|Mar  1 00:00:00 2027 GMT|60|1|ok.example.com
+''');
+      expect(leRes.health, ModuleHealth.critical);
+      expect(leRes.alerts.length, 1);
+      expect(leRes.alerts.first.message, contains('CADUCADO'));
+
+      // HealthCheckService.computeTlsDaysRemaining
+      final now = DateTime.utc(2027, 1, 1, 12, 0);
+      expect(
+        HealthCheckService.computeTlsDaysRemaining(
+          now.add(const Duration(hours: 18)),
+          now,
+        ),
+        1,
+      );
+      expect(
+        HealthCheckService.computeTlsDaysRemaining(
+          now.subtract(const Duration(hours: 5)),
+          now,
+        ),
+        -1,
+      );
+    });
+
+    test('NotificationDispatcherService permite bypass del cooldown cuando alerta escala de WARNING a CRITICAL', () async {
+      final delivered = <String>[];
+      final dispatcher = NotificationDispatcherService(
+        sendOverride: (channel, alert) async {
+          delivered.add(alert.title);
+        },
+      );
+      const server = ServerProfile(
+        id: 'srv-esc',
+        name: 'EscSrv',
+        host: '198.51.100.20',
+        username: 'root',
+      );
+      const channel = NotificationChannelConfig(
+        id: 'ch1',
+        name: 'Test',
+        type: NotificationChannelType.webhook,
+        enabled: true,
+        minSeverity: NotificationMinSeverity.warningAndCritical,
+        cooldownMinutes: 60,
+        webhookUrl: 'https://example.invalid/hook',
+      );
+
+      final t0 = DateTime.utc(2027, 1, 1, 10, 0);
+      final r1 = await dispatcher.dispatchAlerts(
+        channels: const [channel],
+        alerts: const [
+          SystemAlert(
+            key: 'mem:usage',
+            server: server,
+            title: 'RAM al 90%',
+            category: 'Memoria',
+            isCritical: false,
+          ),
+        ],
+        nowOverride: t0,
+      );
+      expect(r1.sentCount, 1);
+
+      // Mismo WARNING 5 min después -> respetado cooldown
+      final r2 = await dispatcher.dispatchAlerts(
+        channels: const [channel],
+        alerts: const [
+          SystemAlert(
+            key: 'mem:usage',
+            server: server,
+            title: 'RAM al 91%',
+            category: 'Memoria',
+            isCritical: false,
+          ),
+        ],
+        nowOverride: t0.add(const Duration(minutes: 5)),
+      );
+      expect(r2.sentCount, 0);
+      expect(r2.skippedByCooldown, 1);
+
+      // Escalado a CRITICAL 6 min después -> bypass de cooldown
+      final r3 = await dispatcher.dispatchAlerts(
+        channels: const [channel],
+        alerts: const [
+          SystemAlert(
+            key: 'mem:usage',
+            server: server,
+            title: 'RAM al 96%',
+            category: 'Memoria',
+            isCritical: true,
+          ),
+        ],
+        nowOverride: t0.add(const Duration(minutes: 6)),
+      );
+      expect(r3.sentCount, 1);
+      expect(delivered.length, 2);
     });
   });
 }

@@ -84,8 +84,11 @@ class SshExecutor {
   final Map<String, _PooledClient> _pool = {};
   final Map<String, Future<SSHClient>> _connecting = {};
   final Map<String, Future<void>> _hostLocks = {};
+  final Map<String, _AsyncSemaphore> _hostSemaphores = {};
   final Set<String> _verifiedSystemHosts = {};
   String? _controlDir;
+
+  static const int maxConcurrentChannelsPerHost = 4;
 
   /// Calcula la huella estándar OpenSSH `SHA256:<base64>` a partir de una clave pública base64.
   static Future<String> computeSha256FingerprintFromBase64Key(
@@ -198,7 +201,10 @@ class SshExecutor {
       final runtime = Platform.environment['XDG_RUNTIME_DIR'];
       final base =
           (runtime != null && runtime.isNotEmpty) ? runtime : '/tmp';
-      final dir = Directory(p.join(base, 'cucusys-ssh'));
+      final suffix = (runtime != null && runtime.isNotEmpty)
+          ? 'cucusys-ssh'
+          : 'cucusys-ssh-${(Platform.environment['USER'] ?? 'u$pid').replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')}';
+      final dir = Directory(p.join(base, suffix));
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
         if (Platform.isLinux || Platform.isMacOS) {
@@ -210,6 +216,69 @@ class SshExecutor {
       _controlDir = dir.path;
     }
     return p.join(_controlDir!, 'cm-%C');
+  }
+
+  /// Limita los canales SSH simultáneos por servidor para respetar `MaxSessions`
+  /// de OpenSSH (defecto 10) y evitar desconexiones en cascada.
+  Future<T> _withHostSemaphore<T>(
+    String hostKey,
+    Future<T> Function() action,
+  ) {
+    final sem = _hostSemaphores.putIfAbsent(
+      hostKey,
+      () => _AsyncSemaphore(maxConcurrentChannelsPerHost),
+    );
+    return sem.run(action);
+  }
+
+  /// Ejecuta un proceso del sistema con timeout real: mata el proceso OS
+  /// (`SIGTERM` -> `SIGKILL`) si vence el tiempo para no dejar procesos `ssh` huérfanos.
+  Future<ProcessResult> _runProcessWithTimeout(
+    String executable,
+    List<String> args,
+    Duration timeout,
+  ) async {
+    final proc = await Process.start(executable, args);
+    final stdoutBuf = StringBuffer();
+    final stderrBuf = StringBuffer();
+    final outDone = proc.stdout
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .listen(stdoutBuf.write)
+        .asFuture<void>();
+    final errDone = proc.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .listen(stderrBuf.write)
+        .asFuture<void>();
+
+    var timedOut = false;
+    final timer = Timer(timeout, () {
+      timedOut = true;
+      try {
+        proc.kill(ProcessSignal.sigterm);
+      } catch (_) {}
+      Timer(const Duration(seconds: 2), () {
+        try {
+          proc.kill(ProcessSignal.sigkill);
+        } catch (_) {}
+      });
+    });
+
+    try {
+      final code = await proc.exitCode;
+      await Future.wait([outDone, errDone]).timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => const [null, null],
+      );
+      if (timedOut) {
+        throw TimeoutException(
+          'Timeout (${timeout.inSeconds}s) ejecutando $executable',
+          timeout,
+        );
+      }
+      return ProcessResult(proc.pid, code, stdoutBuf.toString(), stderrBuf.toString());
+    } finally {
+      timer.cancel();
+    }
   }
 
   /// Serializa ligeramente el acceso por servidor para que la primera llamada
@@ -261,22 +330,34 @@ class SshExecutor {
       return _runViaSystemSsh(server, effectiveCommand, timeout: timeout, sw: sw);
     }
 
-    try {
-      final client = await _getOrConnect(server, timeout: timeout);
-      final res = await client
-          .runWithResult(effectiveCommand)
-          .timeout(timeout);
-      sw.stop();
-      return CommandResult(
-        stdout: utf8.decode(res.stdout, allowMalformed: true),
-        stderr: utf8.decode(res.stderr, allowMalformed: true),
-        exitCode: res.exitCode ?? 0,
-        latencyMs: sw.elapsedMilliseconds,
-      );
-    } catch (e) {
-      disconnect(server.id);
-      rethrow;
-    }
+    final hostKey = '${server.id}::${server.username}@${server.host}:${server.port}';
+    return _withHostSemaphore(hostKey, () async {
+      SSHClient? client;
+      try {
+        client = await _getOrConnect(server, timeout: timeout);
+        final res = await client
+            .runWithResult(effectiveCommand)
+            .timeout(timeout);
+        sw.stop();
+        return CommandResult(
+          stdout: utf8.decode(res.stdout, allowMalformed: true),
+          stderr: utf8.decode(res.stderr, allowMalformed: true),
+          exitCode: res.exitCode ?? 0,
+          latencyMs: sw.elapsedMilliseconds,
+        );
+      } catch (e) {
+        final shouldDisconnect = client == null ||
+            client.isClosed ||
+            e is TimeoutException ||
+            e is SocketException ||
+            e is SSHAuthFailError ||
+            e is HostKeyMismatchException;
+        if (shouldDisconnect) {
+          disconnect(server.id);
+        }
+        rethrow;
+      }
+    });
   }
 
   /// Prueba rápida de conectividad SSH.
@@ -779,7 +860,7 @@ class SshExecutor {
     if (_verifiedSystemHosts.contains(cacheKey)) return;
 
     try {
-      final scan = await Process.run(
+      final scan = await _runProcessWithTimeout(
         'ssh-keyscan',
         [
           '-p',
@@ -788,7 +869,8 @@ class SshExecutor {
           '${timeout.inSeconds.clamp(3, 8)}',
           server.host,
         ],
-      ).timeout(timeout);
+        timeout,
+      );
       if (scan.exitCode != 0) return;
       final scanned = await parseKeyscanFingerprints(scan.stdout as String);
       if (scanned.isEmpty) return;
@@ -835,6 +917,10 @@ class SshExecutor {
         '-o',
         'ConnectTimeout=${timeout.inSeconds}',
         '-o',
+        'ServerAliveInterval=5',
+        '-o',
+        'ServerAliveCountMax=2',
+        '-o',
         'StrictHostKeyChecking=accept-new',
         '-o',
         'ControlMaster=auto',
@@ -846,8 +932,11 @@ class SshExecutor {
         command,
       ];
 
-      final res = await Process.run('ssh', args)
-          .timeout(timeout + const Duration(seconds: 2));
+      final res = await _runProcessWithTimeout(
+        'ssh',
+        args,
+        timeout + const Duration(seconds: 2),
+      );
       sw.stop();
 
       if (res.exitCode == 255) {
@@ -954,5 +1043,31 @@ class SshExecutor {
     }
     return '__CS_IP=\$(printf "%s" "\${SSH_CLIENT:-}" | awk \'{print \$1}\'); '
         'sudo -n sh -c ${shellQuote(wrapper)} _ "\$__CS_IP" ${shellQuote(command)}';
+  }
+}
+
+/// Semáforo asíncrono simple para limitar canales SSH concurrentes por host.
+class _AsyncSemaphore {
+  _AsyncSemaphore(this._max);
+
+  final int _max;
+  int _active = 0;
+  final List<Completer<void>> _waiters = [];
+
+  Future<T> run<T>(Future<T> Function() action) async {
+    if (_active >= _max) {
+      final waiter = Completer<void>();
+      _waiters.add(waiter);
+      await waiter.future;
+    }
+    _active++;
+    try {
+      return await action();
+    } finally {
+      _active--;
+      if (_waiters.isNotEmpty) {
+        _waiters.removeAt(0).complete();
+      }
+    }
   }
 }

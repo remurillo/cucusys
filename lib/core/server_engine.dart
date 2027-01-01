@@ -167,7 +167,7 @@ class CucuSysServerEngine {
     _ssh.onHostKeyMismatch = _handleHostKeyMismatch;
   }
 
-  static const String appVersion = '1.1.7';
+  static const String appVersion = '1.1.8';
   static const int _maxActivityEntries = 150;
 
   final String dataDirectory;
@@ -208,6 +208,7 @@ class CucuSysServerEngine {
   bool _disposed = false;
   DateTime? _lastTokenUsagePersistAt;
   Future<void> _persistChain = Future<void>.value();
+  final Set<String> _refreshingServers = <String>{};
   final Set<String> _autoUpdatingServers = <String>{};
   final Map<String, DateTime> _lastAutoUpdateByServer = <String, DateTime>{};
 
@@ -618,7 +619,7 @@ class CucuSysServerEngine {
       if (m.memUsedPercent >= 95) {
         list.add(
           SystemAlert(
-            key: 'mem:critical',
+            key: 'mem:usage',
             server: s,
             title: 'RAM al ${m.memUsedPercent.toStringAsFixed(0)}%',
             category: 'Memoria',
@@ -628,7 +629,7 @@ class CucuSysServerEngine {
       } else if (m.memUsedPercent >= 88) {
         list.add(
           SystemAlert(
-            key: 'mem:warning',
+            key: 'mem:usage',
             server: s,
             title: 'RAM al ${m.memUsedPercent.toStringAsFixed(0)}%',
             category: 'Memoria',
@@ -1003,98 +1004,129 @@ class CucuSysServerEngine {
     final prev = runtimeFor(serverId);
     _runtime[serverId] = prev.copyWith(isRefreshing: true);
 
+    if (_refreshingServers.contains(serverId)) return;
+    _refreshingServers.add(serverId);
+    final policy = effectivePolicyFor(server);
+    ServerMetrics? collectedMetrics;
     try {
-      final policy = effectivePolicyFor(server);
-      final metrics = await _inspector.collectMetrics(
-        server,
-        watchedProcesses: policy.activeProcesses,
-      );
-
-      // Actualizar ventana deslizante de CPU (60 min)
-      final now = _clock();
-      final cutoff = now.subtract(const Duration(minutes: 65));
-      final updatedCpuHistory = [
-        ...prev.cpuHistory.where((c) => !c.timestamp.isBefore(cutoff)),
-        CpuSample(timestamp: now, cpuPercent: metrics.cpuUsagePercent),
-      ];
-
-      List<SystemdService> services = prev.services;
       try {
-        services = await _inspector.listServices(server);
-      } catch (_) {}
+        final metrics = await _inspector.collectMetrics(
+          server,
+          watchedProcesses: policy.activeProcesses,
+        );
+        collectedMetrics = metrics;
 
-      final moduleResults =
-          Map<String, ModuleInspectionResult>.from(prev.moduleResults);
-      if (includeModules) {
+        // Actualizar ventana deslizante de CPU (60 min)
+        final now = _clock();
+        final cutoff = now.subtract(const Duration(minutes: 65));
+        final updatedCpuHistory = [
+          ...prev.cpuHistory.where((c) => !c.timestamp.isBefore(cutoff)),
+          CpuSample(timestamp: now, cpuPercent: metrics.cpuUsagePercent),
+        ];
+
+        List<SystemdService> services = prev.services;
+        try {
+          services = await _inspector.listServices(server);
+        } catch (_) {}
+
+        final moduleResults =
+            Map<String, ModuleInspectionResult>.from(prev.moduleResults);
         final inspectors = moduleRegistry.inspectorsForServer(
           server,
           template: templateForServer(server),
         );
-        final results = await Future.wait(
-          inspectors.map((insp) async {
-            try {
-              return await insp.inspect(server, _ssh);
-            } catch (e) {
-              return ModuleInspectionResult(
-                moduleId: insp.id,
-                detected: false,
-                collectedAt: _clock(),
-                health: ModuleHealth.unknown,
-                summary: 'Error: $e',
-              );
+        final activeModuleIds = inspectors.map((e) => e.id).toSet();
+        // Purgar resultados y alertas de módulos deshabilitados en este servidor
+        moduleResults.removeWhere((id, _) => !activeModuleIds.contains(id));
+
+        if (includeModules && inspectors.isNotEmpty) {
+          // Concurrencia acotada (máx. 4) para no saturar `MaxSessions` SSH.
+          const maxBatch = 4;
+          for (var i = 0; i < inspectors.length; i += maxBatch) {
+            final batch = inspectors.sublist(
+              i,
+              (i + maxBatch) > inspectors.length
+                  ? inspectors.length
+                  : i + maxBatch,
+            );
+            final results = await Future.wait(
+              batch.map((insp) async {
+                try {
+                  return await insp.inspect(server, _ssh);
+                } catch (e) {
+                  final existing = prev.moduleResults[insp.id];
+                  if (existing != null && existing.detected) {
+                    // Conservar último resultado válido ante fallo transitorio
+                    // para evitar parpadeo de módulos y falsos [OK / RECUPERADO].
+                    return existing;
+                  }
+                  return ModuleInspectionResult(
+                    moduleId: insp.id,
+                    detected: false,
+                    collectedAt: _clock(),
+                    health: ModuleHealth.unknown,
+                    summary: 'Error: $e',
+                  );
+                }
+              }),
+            );
+            for (final r in results) {
+              moduleResults[r.moduleId] = r;
             }
-          }),
-        );
-        for (final r in results) {
-          moduleResults[r.moduleId] = r;
+          }
         }
+
+        _runtime[serverId] = HeadlessServerRuntime(
+          isOnline: true,
+          isRefreshing: false,
+          lastRefreshedAt: _clock().toUtc(),
+          metrics: metrics,
+          services: services,
+          moduleResults: moduleResults,
+          cpuHistory: updatedCpuHistory,
+          healthCheckResults: prev.healthCheckResults,
+        );
+      } on HostKeyMismatchException catch (mm) {
+        _runtime[serverId] = prev.copyWith(
+          isOnline: false,
+          isRefreshing: false,
+          lastRefreshedAt: _clock().toUtc(),
+          lastError: mm.toString(),
+          hostKeyMismatch: mm,
+        );
+      } catch (e) {
+        _runtime[serverId] = prev.copyWith(
+          isOnline: false,
+          isRefreshing: false,
+          lastRefreshedAt: _clock().toUtc(),
+          lastError: e.toString(),
+        );
       }
 
-      _runtime[serverId] = HeadlessServerRuntime(
-        isOnline: true,
-        isRefreshing: false,
-        lastRefreshedAt: _clock().toUtc(),
-        metrics: metrics,
-        services: services,
-        moduleResults: moduleResults,
-        cpuHistory: updatedCpuHistory,
-        healthCheckResults: prev.healthCheckResults,
-      );
-
-      // Ejecutar healthchecks activos (manuales + plantilla + webs descubiertas)
+      // Ejecutar healthchecks HTTP/TCP independientemente de SSH:
+      // si cae sshd/puerto 22, seguimos detectando caídas HTTP/TLS reales.
       final hcRules = effectiveHealthChecksFor(server);
       if (hcRules.isNotEmpty) {
-        final hcResults = await _healthChecks.runAll(
-          server,
-          hcRules,
-          templateRuleIds: policy.templateHealthCheckIds,
-        );
-        _runtime[serverId] =
-            runtimeFor(serverId).copyWith(healthCheckResults: hcResults);
+        try {
+          final hcResults = await _healthChecks.runAll(
+            server,
+            hcRules,
+            templateRuleIds: policy.templateHealthCheckIds,
+          );
+          _runtime[serverId] =
+              runtimeFor(serverId).copyWith(healthCheckResults: hcResults);
+        } catch (_) {}
       } else {
         _runtime[serverId] =
             runtimeFor(serverId).copyWith(healthCheckResults: const []);
       }
 
       _recordFlappingCycleForServer(server);
-      _maybeTriggerScheduledAutoUpdate(server, metrics);
-    } on HostKeyMismatchException catch (mm) {
-      _runtime[serverId] = prev.copyWith(
-        isOnline: false,
-        isRefreshing: false,
-        lastRefreshedAt: _clock().toUtc(),
-        lastError: mm.toString(),
-        hostKeyMismatch: mm,
-      );
-      _recordFlappingCycleForServer(server);
-    } catch (e) {
-      _runtime[serverId] = prev.copyWith(
-        isOnline: false,
-        isRefreshing: false,
-        lastRefreshedAt: _clock().toUtc(),
-        lastError: e.toString(),
-      );
-      _recordFlappingCycleForServer(server);
+      if (collectedMetrics != null) {
+        _maybeTriggerScheduledAutoUpdate(server, collectedMetrics);
+      }
+    } finally {
+      _refreshingServers.remove(serverId);
     }
 
     if (notifyAfter) {
@@ -1326,6 +1358,9 @@ class CucuSysServerEngine {
     _servers = _servers.where((s) => s.id != serverId).toList();
     _runtime.remove(serverId);
     _mutedAlerts = _mutedAlerts.where((m) => m.serverId != serverId).toList();
+    _alertConsecutiveHits.removeWhere((k, _) => k.startsWith('$serverId::'));
+    _knownAlertsById.removeWhere((k, _) => k.startsWith('$serverId::'));
+    _lastAutoUpdateByServer.remove(serverId);
     _notifications.clearServerTracking(serverId);
     _ssh.disconnect(serverId);
     await _persist();
@@ -1871,8 +1906,9 @@ class CucuSysServerEngine {
   Map<String, dynamic> buildStateSnapshot({
     required RemoteServerRole role,
     int historyHours = 24,
+    bool redactSecrets = false,
   }) {
-    final isAdmin = role == RemoteServerRole.admin;
+    final includeSecrets = role == RemoteServerRole.admin && !redactSecrets;
     final now = _clock().toUtc();
     return {
       'serverInfo': {
@@ -1884,7 +1920,8 @@ class CucuSysServerEngine {
         'isRefreshingAll': _isRefreshingAll,
       },
       'healthSummary': buildHealthSummaryJson(),
-      'servers': _servers.map((s) => s.toJson(includeSecrets: isAdmin)).toList(),
+      'servers':
+          _servers.map((s) => s.toJson(includeSecrets: includeSecrets)).toList(),
       'runtime': {
         for (final s in _servers)
           s.id: runtimeFor(s.id).toJson(moduleRegistry),
@@ -1894,7 +1931,7 @@ class CucuSysServerEngine {
       'settings': _settings.toJson(),
       'templates': _templates.map((t) => t.toJson()).toList(),
       'notificationChannels': _notificationChannels
-          .map((c) => c.toJson(includeSecrets: isAdmin))
+          .map((c) => c.toJson(includeSecrets: includeSecrets))
           .toList(),
       'activityLog': _activityLog.take(60).map((e) => e.toJson()).toList(),
       'history': _history

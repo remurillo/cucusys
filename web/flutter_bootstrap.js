@@ -5,11 +5,19 @@
   const showBootError = (msg) => {
     const el = document.getElementById('boot-loader');
     if (!el) return;
-    el.innerHTML =
-      '<div style="color:#f87171;font-weight:600">No se pudo iniciar CucuSys Web</div>' +
-      '<div style="max-width:520px;text-align:center;color:#94a3b8;font-size:13px">' +
-      String(msg || 'Error desconocido') +
-      '</div>';
+    el.textContent = '';
+    const title = document.createElement('div');
+    title.style.color = '#f87171';
+    title.style.fontWeight = '600';
+    title.textContent = 'No se pudo iniciar CucuSys Web';
+    const detail = document.createElement('div');
+    detail.style.maxWidth = '520px';
+    detail.style.textAlign = 'center';
+    detail.style.color = '#94a3b8';
+    detail.style.fontSize = '13px';
+    detail.textContent = String(msg || 'Error desconocido');
+    el.appendChild(title);
+    el.appendChild(detail);
   };
 
   try {

@@ -669,11 +669,63 @@ class _WebServerDetailViewState extends State<WebServerDetailView> {
     super.dispose();
   }
 
+  Future<void> _confirmControlService(
+    String serverId,
+    String unit,
+    String action,
+  ) async {
+    final isDestructive = action == 'stop' || action == 'restart';
+    if (isDestructive) {
+      final label = action == 'stop' ? 'Detener' : 'Reiniciar';
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('$label servicio'),
+          content: Text(
+            '¿Seguro que quieres ${label.toLowerCase()} "$unit" en ${widget.server['name'] ?? serverId}?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              style: action == 'stop'
+                  ? FilledButton.styleFrom(backgroundColor: WebPalette.red)
+                  : null,
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(label),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    try {
+      await widget.client.controlService(serverId, unit, action);
+      await widget.onRefreshState();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Servicio $unit: acción "$action" ejecutada.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: WebPalette.red,
+          content: Text('Error en $unit ($action): $e'),
+        ),
+      );
+    }
+  }
+
   Future<void> _openServiceLogs(String serverId, String unit) async {
+    final logsFuture =
+        widget.client.fetchServiceLogs(serverId, unit, lines: 100);
     await showDialog<void>(
       context: context,
       builder: (ctx) => FutureBuilder<String>(
-        future: widget.client.fetchServiceLogs(serverId, unit, lines: 100),
+        future: logsFuture,
         builder: (ctx, snap) => AlertDialog(
           title: Text('journalctl · $unit'),
           content: SizedBox(
@@ -727,7 +779,7 @@ class _WebServerDetailViewState extends State<WebServerDetailView> {
         cmd,
         withSudo: _cmdSudo,
       );
-      if (!mounted) return;
+      if (!mounted || widget.server['id'] != serverId) return;
       final out = (res['stdout'] as String?) ?? '';
       final err = (res['stderr'] as String?) ?? '';
       final code = res['exitCode'] ?? 0;
@@ -738,7 +790,7 @@ class _WebServerDetailViewState extends State<WebServerDetailView> {
             '${err.isNotEmpty ? '\n[stderr]\n$err' : ''}';
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || widget.server['id'] != serverId) return;
       setState(() {
         _cmdRunning = false;
         _cmdOutput = 'Error: $e';
@@ -1407,7 +1459,9 @@ class _WebServerDetailViewState extends State<WebServerDetailView> {
             final count = (a['attempts'] as num?)?.toInt() ?? 0;
             final recentHour =
                 (a['recentHourAttempts'] as num?)?.toInt() ?? 0;
-            final actionable = count >= 8 || recentHour >= 5;
+            final actionable = recentHour >= 5 ||
+                (count >= 8 && recentHour >= 3) ||
+                count >= 20;
             if (ip.isNotEmpty) {
               unbannedTargets.add((
                 ip: ip,
@@ -2350,11 +2404,8 @@ class _WebServerDetailViewState extends State<WebServerDetailView> {
                             IconButton(
                               tooltip: 'Reiniciar',
                               icon: const Icon(Icons.restart_alt, size: 18),
-                              onPressed: () async {
-                                await widget.client
-                                    .controlService(sid, unit, 'restart');
-                                await widget.onRefreshState();
-                              },
+                              onPressed: () =>
+                                  _confirmControlService(sid, unit, 'restart'),
                             ),
                             IconButton(
                               tooltip: active ? 'Detener' : 'Iniciar',
@@ -2364,14 +2415,11 @@ class _WebServerDetailViewState extends State<WebServerDetailView> {
                                     : Icons.play_arrow,
                                 size: 18,
                               ),
-                              onPressed: () async {
-                                await widget.client.controlService(
-                                  sid,
-                                  unit,
-                                  active ? 'stop' : 'start',
-                                );
-                                await widget.onRefreshState();
-                              },
+                              onPressed: () => _confirmControlService(
+                                sid,
+                                unit,
+                                active ? 'stop' : 'start',
+                              ),
                             ),
                           ],
                         ],

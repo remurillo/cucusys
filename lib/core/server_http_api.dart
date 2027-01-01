@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
@@ -50,7 +51,12 @@ class CucuSysServerHttpApi {
 
   HttpServer? _httpServer;
   final Set<WebSocket> _wsClients = {};
+  final Set<WebSocket> _logWsClients = {};
+  final Map<WebSocket, String> _wsTokenByClient = {};
   StreamSubscription<Map<String, dynamic>>? _engineSub;
+
+  static const int _maxJsonBodyBytes = 1024 * 1024; // 1 MiB
+  static const int _maxConcurrentLogStreams = 12;
 
   int get boundPort => _httpServer?.port ?? port;
   String get boundAddress => _httpServer?.address.address ?? host;
@@ -69,14 +75,34 @@ class CucuSysServerHttpApi {
   Future<void> stop() async {
     await _engineSub?.cancel();
     _engineSub = null;
-    for (final ws in List<WebSocket>.from(_wsClients)) {
+    for (final ws in [
+      ...List<WebSocket>.from(_wsClients),
+      ...List<WebSocket>.from(_logWsClients),
+    ]) {
       try {
         await ws.close(WebSocketStatus.goingAway, 'server_stopping');
       } catch (_) {}
     }
     _wsClients.clear();
+    _logWsClients.clear();
+    _wsTokenByClient.clear();
     await _httpServer?.close(force: true);
     _httpServer = null;
+  }
+
+  Future<void> _closeWebSocketsForToken(String tokenId) async {
+    final toClose = _wsTokenByClient.entries
+        .where((e) => e.value == tokenId)
+        .map((e) => e.key)
+        .toList();
+    for (final ws in toClose) {
+      _wsClients.remove(ws);
+      _logWsClients.remove(ws);
+      _wsTokenByClient.remove(ws);
+      try {
+        await ws.close(4001, 'token_revoked');
+      } catch (_) {}
+    }
   }
 
   void _broadcastWsEvent(Map<String, dynamic> event) {
@@ -224,9 +250,13 @@ class CucuSysServerHttpApi {
       if (method == 'GET' && path == '/api/v1/state') {
         final hours =
             int.tryParse(req.uri.queryParameters['historyHours'] ?? '24') ?? 24;
+        final redactRaw =
+            (req.uri.queryParameters['redactSecrets'] ?? '').trim().toLowerCase();
+        final redactSecrets = redactRaw == '1' || redactRaw == 'true';
         final snapshot = engine.buildStateSnapshot(
           role: token.role,
           historyHours: hours.clamp(1, 24 * 30),
+          redactSecrets: redactSecrets,
         );
         await _sendJson(req.response, HttpStatus.ok, snapshot);
         return;
@@ -262,7 +292,7 @@ class CucuSysServerHttpApi {
           segments[4] == 'logs' &&
           segments[5] == 'stream') {
         final serverId = segments[3];
-        await _upgradeLogStreamWebSocket(req, serverId);
+        await _upgradeLogStreamWebSocket(req, serverId, token);
         return;
       }
 
@@ -950,7 +980,11 @@ class CucuSysServerHttpApi {
           segments[0] == 'api' &&
           segments[1] == 'v1' &&
           segments[2] == 'tokens') {
-        final ok = await engine.revokeToken(segments[3]);
+        final revokedId = segments[3];
+        final ok = await engine.revokeToken(revokedId);
+        if (ok) {
+          await _closeWebSocketsForToken(revokedId);
+        }
         await _sendJson(
           req.response,
           ok ? HttpStatus.ok : HttpStatus.notFound,
@@ -961,6 +995,10 @@ class CucuSysServerHttpApi {
 
       await _sendJson(req.response, HttpStatus.notFound, {
         'error': 'Endpoint no encontrado: $method $path',
+      });
+    } on _PayloadTooLargeException catch (e) {
+      await _sendJson(req.response, HttpStatus.requestEntityTooLarge, {
+        'error': e.message,
       });
     } on FormatException catch (e) {
       await _sendJson(req.response, HttpStatus.badRequest, {
@@ -988,7 +1026,9 @@ class CucuSysServerHttpApi {
       return;
     }
     final ws = await WebSocketTransformer.upgrade(req);
+    ws.pingInterval = const Duration(seconds: 25);
     _wsClients.add(ws);
+    _wsTokenByClient[ws] = token.id;
     ws.add(
       jsonEncode({
         'type': 'welcome',
@@ -997,6 +1037,11 @@ class CucuSysServerHttpApi {
         'timestamp': DateTime.now().toUtc().toIso8601String(),
       }),
     );
+
+    void removeWs() {
+      _wsClients.remove(ws);
+      _wsTokenByClient.remove(ws);
+    }
 
     ws.listen(
       (message) {
@@ -1014,8 +1059,8 @@ class CucuSysServerHttpApi {
           } catch (_) {}
         }
       },
-      onDone: () => _wsClients.remove(ws),
-      onError: (_) => _wsClients.remove(ws),
+      onDone: removeWs,
+      onError: (_) => removeWs(),
       cancelOnError: true,
     );
   }
@@ -1023,10 +1068,17 @@ class CucuSysServerHttpApi {
   Future<void> _upgradeLogStreamWebSocket(
     HttpRequest req,
     String serverId,
+    ServerApiToken token,
   ) async {
     if (engine.findServer(serverId) == null) {
       await _sendJson(req.response, HttpStatus.notFound, {
         'error': 'Servidor no encontrado',
+      });
+      return;
+    }
+    if (_logWsClients.length >= _maxConcurrentLogStreams) {
+      await _sendJson(req.response, HttpStatus.tooManyRequests, {
+        'error': 'Demasiados streams de logs activos simultáneamente',
       });
       return;
     }
@@ -1047,10 +1099,19 @@ class CucuSysServerHttpApi {
     }
 
     final ws = await WebSocketTransformer.upgrade(req);
+    ws.pingInterval = const Duration(seconds: 25);
+    _logWsClients.add(ws);
+    _wsTokenByClient[ws] = token.id;
+
+    final qPath = shellQuote(logPath);
+    final safeTailCmd =
+        'REAL=\$(readlink -f $qPath 2>/dev/null || true); '
+        'case "\$REAL" in /var/log/*) exec tail -n 60 -F "\$REAL" ;; '
+        '*) echo "Ruta fuera de /var/log/" >&2; exit 2 ;; esac';
     final sub = engine
         .streamRemoteCommand(
           serverId,
-          'tail -n 60 -F ${shellQuote(logPath)}',
+          safeTailCmd,
           withSudo: true,
         )
         .listen(
@@ -1072,10 +1133,16 @@ class CucuSysServerHttpApi {
       },
     );
 
+    void cleanupLogWs() {
+      _logWsClients.remove(ws);
+      _wsTokenByClient.remove(ws);
+      unawaited(sub.cancel());
+    }
+
     ws.listen(
       (_) {},
-      onDone: () => sub.cancel(),
-      onError: (_) => sub.cancel(),
+      onDone: cleanupLogWs,
+      onError: (_) => cleanupLogWs(),
       cancelOnError: true,
     );
   }
@@ -1092,8 +1159,29 @@ class CucuSysServerHttpApi {
     return engine.authenticateToken(candidate);
   }
 
+  Future<String> _readBodyLimited(HttpRequest req) async {
+    final contentLength = req.contentLength;
+    if (contentLength > _maxJsonBodyBytes) {
+      throw const _PayloadTooLargeException(
+        'Cuerpo de la petición demasiado grande (máx. 1 MiB)',
+      );
+    }
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    await for (final chunk in req) {
+      total += chunk.length;
+      if (total > _maxJsonBodyBytes) {
+        throw const _PayloadTooLargeException(
+          'Cuerpo de la petición demasiado grande (máx. 1 MiB)',
+        );
+      }
+      builder.add(chunk);
+    }
+    return utf8.decode(builder.takeBytes());
+  }
+
   Future<Map<String, dynamic>> _readJsonBody(HttpRequest req) async {
-    final raw = await utf8.decoder.bind(req).join();
+    final raw = await _readBodyLimited(req);
     if (raw.trim().isEmpty) {
       throw const FormatException('Cuerpo JSON vacío');
     }
@@ -1105,7 +1193,7 @@ class CucuSysServerHttpApi {
   }
 
   Future<Map<String, dynamic>?> _readJsonBodyOptional(HttpRequest req) async {
-    final raw = await utf8.decoder.bind(req).join();
+    final raw = await _readBodyLimited(req);
     if (raw.trim().isEmpty) return null;
     final decoded = jsonDecode(raw);
     if (decoded is Map<String, dynamic>) return decoded;
@@ -1139,6 +1227,29 @@ class CucuSysServerHttpApi {
 
     var file = File(target);
     if (!await file.exists()) {
+      final ext = p.extension(relPath).toLowerCase();
+      const nonSpaAssetExts = {
+        '.js',
+        '.mjs',
+        '.css',
+        '.wasm',
+        '.png',
+        '.jpg',
+        '.jpeg',
+        '.svg',
+        '.ico',
+        '.json',
+        '.map',
+        '.woff',
+        '.woff2',
+        '.ttf',
+      };
+      if (nonSpaAssetExts.contains(ext)) {
+        await _sendJson(req.response, HttpStatus.notFound, {
+          'error': 'Recurso estático no encontrado: /$relPath',
+        });
+        return;
+      }
       // Fallback SPA para Flutter Web
       file = File(p.join(root, 'index.html'));
       if (!await file.exists()) {
@@ -1153,7 +1264,10 @@ class CucuSysServerHttpApi {
     final baseName = p.basename(file.path).toLowerCase();
     if (baseName == 'index.html' ||
         baseName == 'flutter_bootstrap.js' ||
-        baseName == 'flutter_service_worker.js') {
+        baseName == 'flutter_service_worker.js' ||
+        baseName == 'main.dart.js' ||
+        baseName == 'flutter.js' ||
+        baseName == 'manifest.json') {
       req.response.headers.set('Cache-Control', 'no-cache');
     }
     if (req.method == 'HEAD') {
@@ -1235,4 +1349,9 @@ class CucuSysServerHttpApi {
     res.write(jsonEncode(body));
     await res.close();
   }
+}
+
+class _PayloadTooLargeException implements Exception {
+  const _PayloadTooLargeException(this.message);
+  final String message;
 }

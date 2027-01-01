@@ -178,14 +178,15 @@ String formatUptimeShort(int seconds) {
 
 Color healthColorForScore(int score) {
   if (score >= 90) return WebPalette.green;
-  if (score >= 70) return WebPalette.amber;
+  if (score >= 70) return WebPalette.cyan;
+  if (score >= 45) return WebPalette.amber;
   return WebPalette.red;
 }
 
 String healthLabelForScore(int score) {
-  if (score >= 90) return 'ÓPTIMO';
-  if (score >= 75) return 'ESTABLE';
-  if (score >= 55) return 'ATENCIÓN';
+  if (score >= 90) return 'EXCELENTE';
+  if (score >= 70) return 'ESTABLE';
+  if (score >= 45) return 'ATENCIÓN';
   return 'CRÍTICO';
 }
 
@@ -504,21 +505,40 @@ class WebTopologyView extends StatelessWidget {
           alignment: WrapAlignment.center,
           children: [
             for (final s in servers)
-              SizedBox(
-                width: 240,
-                height: 112,
-                child: _TopologyServerNodeCard(
-                  server: s,
-                  rt: runtime[s['id']] as Map<String, dynamic>? ?? const {},
-                  serverAlerts:
-                      alerts.where((a) => a['serverId'] == s['id']).toList(),
-                  accent: ((runtime[s['id']] as Map?)?['isOnline'] == true)
-                      ? WebPalette.green
-                      : WebPalette.red,
-                  onTap: () => onSelectServer(s['id'] as String),
-                  onTapModules: () =>
-                      onSelectServer(s['id'] as String, initialTab: 1),
-                ),
+              Builder(
+                builder: (_) {
+                  final sid = s['id'] as String;
+                  final rt = runtime[sid] as Map<String, dynamic>? ?? const {};
+                  final paused = (s['monitoringPaused'] as bool?) ?? false;
+                  final isOnline = rt['isOnline'] as bool?;
+                  final srvAlerts =
+                      alerts.where((a) => a['serverId'] == sid).toList();
+                  final hasCrit = srvAlerts.any((a) => a['isCritical'] == true);
+                  final accent = paused
+                      ? Colors.grey
+                      : (isOnline == true
+                          ? (hasCrit
+                              ? WebPalette.red
+                              : (srvAlerts.isNotEmpty
+                                  ? WebPalette.amber
+                                  : WebPalette.green))
+                          : (isOnline == false
+                              ? WebPalette.red
+                              : Colors.white30));
+                  return SizedBox(
+                    width: 240,
+                    height: 112,
+                    child: _TopologyServerNodeCard(
+                      server: s,
+                      rt: rt,
+                      serverAlerts: srvAlerts,
+                      accent: accent,
+                      onTap: () => onSelectServer(sid),
+                      onTapModules: () =>
+                          onSelectServer(sid, initialTab: 1),
+                    ),
+                  );
+                },
               ),
           ],
         ),

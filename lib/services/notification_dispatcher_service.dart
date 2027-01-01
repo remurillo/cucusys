@@ -101,7 +101,11 @@ class NotificationDispatcherService {
 
         final cdKey = '${channel.id}::${alert.server.id}::${alert.key}';
         final last = _lastSent[cdKey];
-        if (last != null &&
+        final prevAlert = _notifiedAlerts[cdKey];
+        final escalatedToCritical =
+            alert.isCritical && prevAlert != null && !prevAlert.isCritical;
+        if (!escalatedToCritical &&
+            last != null &&
             channel.cooldownMinutes > 0 &&
             now.difference(last).inMinutes < channel.cooldownMinutes) {
           skippedCooldown++;

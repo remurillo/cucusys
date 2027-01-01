@@ -208,7 +208,7 @@ for f in /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
         tmp = line; n_close = gsub(/\}/, "}", tmp)
         depth += n_open - n_close
         if (line ~ /listen[[:space:]]+[^;]*443/ || line ~ /ssl_certificate[[:space:]]/) ssl = 1
-        if (line ~ /return[[:space:]]+444([[:space:];]|$)/) drop = 1
+        if (depth == 1 && line ~ /return[[:space:]]+444([[:space:];]|$)/) drop = 1
         if (line ~ /server_name[[:space:]]+/) {
           s = line
           sub(/.*server_name[[:space:]]+/, "", s)

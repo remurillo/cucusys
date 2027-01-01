@@ -121,7 +121,13 @@ class _WebRootScreenState extends State<_WebRootScreen> {
   Map<String, dynamic>? _snapshot;
   Timer? _pollTimer;
   Timer? _reconnectTimer;
+  Timer? _wsPingTimer;
   Timer? _debounceTimer;
+  void Function()? _disposeWakeListener;
+  int _wsReconnectAttempt = 0;
+  bool _syncInFlight = false;
+  int _syncSeq = 0;
+  DateTime? _rateLimitedUntil;
 
   _WebSection _section = _WebSection.topology;
   String? _selectedServerId;
@@ -143,12 +149,24 @@ class _WebRootScreenState extends State<_WebRootScreen> {
     if (_tokenCtrl.text.trim().isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _connect());
     }
+    _disposeWakeListener = CucuSysWebApiClient.registerBrowserWakeListener(() {
+      final client = _client;
+      if (!mounted || client == null) return;
+      if (!_wsConnected) {
+        _wsReconnectAttempt = 0;
+        _connectWs(client);
+      }
+      unawaited(_refreshSnapshot());
+    });
   }
 
   @override
   void dispose() {
+    _disposeWakeListener?.call();
+    _disposeWakeListener = null;
     _pollTimer?.cancel();
     _reconnectTimer?.cancel();
+    _wsPingTimer?.cancel();
     _debounceTimer?.cancel();
     _client?.dispose();
     _urlCtrl.dispose();
@@ -157,6 +175,7 @@ class _WebRootScreenState extends State<_WebRootScreen> {
   }
 
   Future<void> _connect() async {
+    if (_connecting) return;
     final url = RemoteServerProfile.normalizeUrl(_urlCtrl.text);
     final token = _tokenCtrl.text.trim();
     if (url.isEmpty || token.isEmpty) {
@@ -179,6 +198,8 @@ class _WebRootScreenState extends State<_WebRootScreen> {
       }
       _client?.dispose();
       _client = client;
+      _rateLimitedUntil = null;
+      _wsReconnectAttempt = 0;
       CucuSysWebApiClient.saveSession(
         url: url,
         token: token,
@@ -203,33 +224,62 @@ class _WebRootScreenState extends State<_WebRootScreen> {
   }
 
   void _startLiveSync(CucuSysWebApiClient client) {
+    _schedulePollTimer(client);
+    _connectWs(client);
+  }
+
+  void _schedulePollTimer(CucuSysWebApiClient client) {
     _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+    // Con WebSocket activo basta un respaldo cada 60s; sin WS, cada 20s.
+    final interval =
+        _wsConnected ? const Duration(seconds: 60) : const Duration(seconds: 20);
+    _pollTimer = Timer.periodic(interval, (_) {
       if (_client == client) {
         unawaited(_refreshSnapshot());
       }
     });
-    _connectWs(client);
   }
 
   void _connectWs(CucuSysWebApiClient client) {
     if (_client != client) return;
+    if (_rateLimitedUntil != null &&
+        DateTime.now().isBefore(_rateLimitedUntil!)) {
+      return;
+    }
+    _wsPingTimer?.cancel();
     client.connectWebSocket(
       onOpen: () {
         if (!mounted || _client != client) return;
+        _wsReconnectAttempt = 0;
         setState(() => _wsConnected = true);
+        _schedulePollTimer(client);
+        _wsPingTimer?.cancel();
+        _wsPingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+          if (_client == client && _wsConnected) {
+            client.sendWebSocketPing();
+          }
+        });
       },
       onClose: () {
         if (!mounted || _client != client) return;
+        _wsPingTimer?.cancel();
         setState(() => _wsConnected = false);
+        _schedulePollTimer(client);
         _reconnectTimer?.cancel();
-        _reconnectTimer = Timer(const Duration(seconds: 5), () {
-          if (mounted && _client == client) _connectWs(client);
+        const backoffSecs = [2, 4, 8, 15, 30];
+        final idx = _wsReconnectAttempt.clamp(0, backoffSecs.length - 1);
+        final delay = Duration(seconds: backoffSecs[idx]);
+        _wsReconnectAttempt++;
+        _reconnectTimer = Timer(delay, () {
+          if (mounted && _client == client) {
+            _connectWs(client);
+          }
         });
       },
       onEvent: (event) {
         if (!mounted || _client != client) return;
-        if (event['type'] == 'state_update') {
+        final type = event['type'];
+        if (type == 'state_update' || type == 'activity') {
           _debounceTimer?.cancel();
           _debounceTimer = Timer(const Duration(milliseconds: 300), () {
             unawaited(_refreshSnapshot());
@@ -241,25 +291,62 @@ class _WebRootScreenState extends State<_WebRootScreen> {
 
   Future<void> _refreshSnapshot() async {
     final client = _client;
-    if (client == null) return;
+    if (client == null || _syncInFlight) return;
+    if (_rateLimitedUntil != null &&
+        DateTime.now().isBefore(_rateLimitedUntil!)) {
+      return;
+    }
+    _syncInFlight = true;
+    final seq = ++_syncSeq;
     try {
       final state = await client.fetchState(historyHours: 24);
-      if (!mounted || _client != client) return;
+      if (!mounted || _client != client || seq != _syncSeq) return;
       setState(() => _snapshot = state);
-    } catch (_) {}
+    } on WebApiException catch (e) {
+      if (!mounted || _client != client) return;
+      if (e.statusCode == 401) {
+        _logout(
+          reason:
+              'Sesión cerrada: el token ha sido revocado o dejó de ser válido (HTTP 401).',
+        );
+      } else if (e.statusCode == 429) {
+        _rateLimitedUntil = DateTime.now().add(const Duration(seconds: 60));
+        _reconnectTimer?.cancel();
+        _wsPingTimer?.cancel();
+        client.disconnectWebSocket();
+        setState(() => _wsConnected = false);
+      }
+    } catch (_) {
+      // Error de red transitorio: mantener último snapshot y dejar que el próximo ciclo reintente.
+    } finally {
+      _syncInFlight = false;
+    }
   }
 
-  void _logout() {
+  void _logout({String? reason}) {
     _pollTimer?.cancel();
     _reconnectTimer?.cancel();
+    _wsPingTimer?.cancel();
     _debounceTimer?.cancel();
     _client?.dispose();
     _client = null;
+    _syncInFlight = false;
+    _syncSeq++;
+    _wsReconnectAttempt = 0;
+    _rateLimitedUntil = null;
     CucuSysWebApiClient.clearSession();
     setState(() {
       _snapshot = null;
       _wsConnected = false;
+      _role = RemoteServerRole.unknown;
+      _serverVersion = '';
+      _tokenName = '';
+      _section = _WebSection.topology;
       _selectedServerId = null;
+      _selectedServerInitialTab = 0;
+      _focusedModuleId = null;
+      _searchQuery = '';
+      _loginError = reason;
       _tokenCtrl.clear();
     });
   }
@@ -1086,6 +1173,8 @@ class _WebRootScreenState extends State<_WebRootScreen> {
                                                   : null,
                                               onTap: () => setState(() {
                                                 _selectedServerId = sid;
+                                                _selectedServerInitialTab = 0;
+                                                _focusedModuleId = null;
                                               }),
                                             );
                                           },
@@ -1103,6 +1192,7 @@ class _WebRootScreenState extends State<_WebRootScreen> {
                       Expanded(
                         child: selectedServer != null && _client != null
                             ? WebServerDetailView(
+                                key: ValueKey(selectedServer['id']),
                                 client: _client!,
                                 server: selectedServer,
                                 runtime: runtime[selectedServer['id']]

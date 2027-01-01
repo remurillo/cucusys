@@ -30,6 +30,11 @@ class CucuSysWebApiClient {
   final String token;
   final http.Client _http;
   platform.PlatformWebSocketHandle? _wsHandle;
+  int _wsGeneration = 0;
+
+  static const Duration _defaultTimeout = Duration(seconds: 20);
+  static const Duration _longTimeout = Duration(seconds: 120);
+  static const Duration _domainTimeout = Duration(seconds: 240);
 
   static String get defaultOrigin => platform.detectBrowserOrigin();
 
@@ -73,32 +78,42 @@ class CucuSysWebApiClient {
     String method,
     String path, {
     Map<String, dynamic>? body,
+    Duration timeout = _defaultTimeout,
   }) async {
     final uri = Uri.parse('$baseUrl$path');
-    final http.Response res;
+    final Future<http.Response> pending;
     switch (method) {
       case 'GET':
-        res = await _http.get(uri, headers: _headers());
+        pending = _http.get(uri, headers: _headers());
         break;
       case 'POST':
-        res = await _http.post(
+        pending = _http.post(
           uri,
           headers: _headers(jsonBody: body != null),
           body: body != null ? jsonEncode(body) : null,
         );
         break;
       case 'PUT':
-        res = await _http.put(
+        pending = _http.put(
           uri,
           headers: _headers(jsonBody: body != null),
           body: body != null ? jsonEncode(body) : null,
         );
         break;
       case 'DELETE':
-        res = await _http.delete(uri, headers: _headers());
+        pending = _http.delete(uri, headers: _headers());
         break;
       default:
         throw UnsupportedError('Método HTTP $method no soportado');
+    }
+    final http.Response res;
+    try {
+      res = await pending.timeout(timeout);
+    } on TimeoutException {
+      throw WebApiException(
+        408,
+        'Tiempo de espera agotado (${timeout.inSeconds}s) contactando con el servidor.',
+      );
     }
 
     Map<String, dynamic> map = const {};
@@ -131,14 +146,17 @@ class CucuSysWebApiClient {
       fetchAuthMe() async {
     final map = await _request('GET', '/api/v1/auth/me');
     return (
-      version: (map['version'] as String?) ?? '1.1.7',
+      version: (map['version'] as String?) ?? '1.1.8',
       role: RemoteServerRole.fromWire(map['role'] as String?),
       tokenName: (map['tokenName'] as String?) ?? 'Token',
     );
   }
 
   Future<Map<String, dynamic>> fetchState({int historyHours = 24}) {
-    return _request('GET', '/api/v1/state?historyHours=$historyHours');
+    return _request(
+      'GET',
+      '/api/v1/state?historyHours=$historyHours&redactSecrets=1',
+    );
   }
 
   Future<void> triggerRefreshAll() async {
@@ -221,6 +239,7 @@ class CucuSysWebApiClient {
       'POST',
       '/api/v1/servers/${Uri.encodeComponent(serverId)}/exec',
       body: {'command': command, 'withSudo': withSudo},
+      timeout: _longTimeout,
     );
   }
 
@@ -228,6 +247,7 @@ class CucuSysWebApiClient {
     return _request(
       'POST',
       '/api/v1/servers/${Uri.encodeComponent(serverId)}/updates/apply',
+      timeout: _longTimeout,
     );
   }
 
@@ -279,6 +299,7 @@ class CucuSysWebApiClient {
       'POST',
       '/api/v1/servers/${Uri.encodeComponent(serverId)}/fail2ban/install',
       body: {'extraIgnoreIps': extraIgnoreIps.trim()},
+      timeout: _longTimeout,
     );
   }
 
@@ -320,6 +341,7 @@ class CucuSysWebApiClient {
       'POST',
       '/api/v1/servers/${Uri.encodeComponent(serverId)}/unattended-upgrades/install',
       body: const {},
+      timeout: _longTimeout,
     );
   }
 
@@ -399,6 +421,7 @@ class CucuSysWebApiClient {
         'email': email.trim(),
         'enableSsl': enableSsl,
       },
+      timeout: _domainTimeout,
     );
   }
 
@@ -424,6 +447,7 @@ class CucuSysWebApiClient {
     required void Function() onClose,
   }) {
     disconnectWebSocket();
+    final gen = ++_wsGeneration;
     final httpUri = Uri.parse('$baseUrl/api/v1/ws');
     final wsScheme = httpUri.scheme == 'https' ? 'wss' : 'ws';
     final wsUri = httpUri.replace(
@@ -432,9 +456,14 @@ class CucuSysWebApiClient {
     );
     _wsHandle = platform.connectPlatformWebSocket(
       wsUri.toString(),
-      onOpen: onOpen,
-      onClose: onClose,
+      onOpen: () {
+        if (gen == _wsGeneration) onOpen();
+      },
+      onClose: () {
+        if (gen == _wsGeneration) onClose();
+      },
       onMessage: (raw) {
+        if (gen != _wsGeneration) return;
         try {
           final decoded = jsonDecode(raw);
           if (decoded is Map<String, dynamic>) {
@@ -445,10 +474,18 @@ class CucuSysWebApiClient {
     );
   }
 
+  void sendWebSocketPing() {
+    _wsHandle?.send('{"type":"ping"}');
+  }
+
   void disconnectWebSocket() {
+    _wsGeneration++;
     _wsHandle?.close();
     _wsHandle = null;
   }
+
+  static void Function() registerBrowserWakeListener(void Function() onWake) =>
+      platform.registerBrowserWakeListener(onWake);
 
   void dispose() {
     disconnectWebSocket();

@@ -70,19 +70,30 @@ if ! command -v nginx >/dev/null 2>&1; then
   echo "NOT_FOUND"
   exit 0
 fi
+ACTIVE_STATE=$(systemctl is-active nginx 2>/dev/null || echo inactive)
+ENABLED_STATE=$(systemctl is-enabled nginx 2>/dev/null || echo disabled)
+if [ "$ACTIVE_STATE" != "active" ] && [ "$ENABLED_STATE" != "enabled" ] && [ "$ENABLED_STATE" != "enabled-runtime" ]; then
+  echo "NOT_FOUND"
+  exit 0
+fi
 echo "FOUND:1"
 echo "VERSION:$(nginx -v 2>&1 | head -n 1)"
-echo "ACTIVE:$(systemctl is-active nginx 2>/dev/null || echo inactive)"
+echo "ACTIVE:$ACTIVE_STATE"
 CFG=$(nginx -t 2>&1); RC=$?
 echo "CFG_RC:$RC"
 echo "CFG_MSG:$(echo "$CFG" | tr '\n' ' ')"
 if [ -d /etc/nginx/sites-available ] && [ -d /etc/nginx/sites-enabled ]; then
   echo "SITES_DIRS:1"
-  ls -1 /etc/nginx/sites-enabled 2>/dev/null | sed 's/^/ENABLED:/'
+  {
+    ls -1 /etc/nginx/sites-enabled 2>/dev/null || true
+    if [ -d /etc/nginx/conf.d ]; then
+      ls -1 /etc/nginx/conf.d/*.conf 2>/dev/null | xargs -r -n1 basename 2>/dev/null || true
+    fi
+  } | sort -u | sed 's/^/ENABLED:/'
   ls -1 /etc/nginx/sites-available 2>/dev/null | sed 's/^/AVAILABLE:/'
 elif [ -d /etc/nginx/conf.d ]; then
   echo "SITES_DIRS:0"
-  ls -1 /etc/nginx/conf.d 2>/dev/null | sed 's/^/ENABLED:/'
+  ls -1 /etc/nginx/conf.d/*.conf 2>/dev/null | xargs -r -n1 basename 2>/dev/null | sed 's/^/ENABLED:/'
 fi
 ''';
     final res = await ssh.runCommand(server, script, withSudo: true);
@@ -248,6 +259,12 @@ if ! command -v apache2ctl >/dev/null 2>&1 && ! command -v httpd >/dev/null 2>&1
 fi
 SVC="apache2"
 systemctl list-unit-files httpd.service 2>/dev/null | grep -q httpd && SVC="httpd"
+ACTIVE_STATE=$(systemctl is-active "$SVC" 2>/dev/null || echo inactive)
+ENABLED_STATE=$(systemctl is-enabled "$SVC" 2>/dev/null || echo disabled)
+if [ "$ACTIVE_STATE" != "active" ] && [ "$ENABLED_STATE" != "enabled" ] && [ "$ENABLED_STATE" != "enabled-runtime" ]; then
+  echo "NOT_FOUND"
+  exit 0
+fi
 echo "FOUND:$SVC"
 if command -v apache2ctl >/dev/null 2>&1; then
   echo "VERSION:$(apache2ctl -v 2>&1 | head -n 1)"
@@ -256,7 +273,7 @@ else
   echo "VERSION:$(httpd -v 2>&1 | head -n 1)"
   CFG=$(httpd -t 2>&1); RC=$?
 fi
-echo "ACTIVE:$(systemctl is-active $SVC 2>/dev/null || echo inactive)"
+echo "ACTIVE:$ACTIVE_STATE"
 echo "CFG_RC:$RC"
 echo "CFG_MSG:$(echo "$CFG" | tr '\n' ' ')"
 if command -v a2ensite >/dev/null 2>&1 && [ -d /etc/apache2/sites-available ]; then
@@ -265,7 +282,7 @@ if command -v a2ensite >/dev/null 2>&1 && [ -d /etc/apache2/sites-available ]; t
   ls -1 /etc/apache2/sites-available 2>/dev/null | sed 's/^/AVAILABLE:/'
 elif [ -d /etc/httpd/conf.d ]; then
   echo "A2TOOLS:0"
-  ls -1 /etc/httpd/conf.d 2>/dev/null | sed 's/^/ENABLED:/'
+  ls -1 /etc/httpd/conf.d/*.conf 2>/dev/null | xargs -r -n1 basename 2>/dev/null | grep -vE '^(welcome|autoindex|userdir|ssl)\.conf$' | sed 's/^/ENABLED:/'
 fi
 ''';
     final res = await ssh.runCommand(server, script, withSudo: true);
@@ -442,23 +459,44 @@ class LetsEncryptInspector extends CoreModuleInspector {
     SshExecutor ssh,
   ) async {
     const script = r'''
+export PATH="$PATH:/snap/bin:/usr/local/bin"
 if ! command -v certbot >/dev/null 2>&1 && [ ! -d /etc/letsencrypt/live ]; then
   echo "NOT_FOUND"
   exit 0
 fi
 echo "FOUND:1"
+TIMER="inactive"
+if systemctl is-active --quiet certbot.timer 2>/dev/null || \
+   systemctl is-active --quiet snap.certbot.renew.timer 2>/dev/null || \
+   systemctl is-active --quiet certbot-renew.timer 2>/dev/null || \
+   [ -f /etc/cron.d/certbot ]; then
+  TIMER="active"
+fi
 if command -v certbot >/dev/null 2>&1; then
   echo "CERTBOT:1"
-  TIMER="inactive"
-  if systemctl is-active --quiet certbot.timer 2>/dev/null || systemctl is-active --quiet snap.certbot.renew.timer 2>/dev/null; then
-    TIMER="active"
-  fi
   echo "TIMER:$TIMER"
   echo "===CERTS==="
-  certbot certificates 2>/dev/null
+  certbot certificates 2>/dev/null || true
 else
   echo "CERTBOT:0"
-  echo "TIMER:inactive"
+  echo "TIMER:$TIMER"
+fi
+if [ -d /etc/letsencrypt/live ] && command -v openssl >/dev/null 2>&1; then
+  echo "===OPENSSL_CERTS==="
+  NOW_S=$(date +%s)
+  for d in /etc/letsencrypt/live/*/; do
+    [ -r "${d}fullchain.pem" ] || continue
+    NAME=$(basename "$d")
+    END_STR=$(openssl x509 -in "${d}fullchain.pem" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+    [ -z "$END_STR" ] && continue
+    END_S=$(date -d "$END_STR" +%s 2>/dev/null || echo 0)
+    DAYS=$(( (END_S - NOW_S) / 86400 ))
+    VALID=1
+    [ "$END_S" -le "$NOW_S" ] && VALID=0
+    DOMS=$(openssl x509 -in "${d}fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^, ]+' | sed 's/^DNS://' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    [ -z "$DOMS" ] && DOMS="$NAME"
+    echo "OSSL|$NAME|$END_STR|$DAYS|$VALID|$DOMS"
+  done
 fi
 ''';
     final res = await ssh.runCommand(server, script, withSudo: true);
@@ -526,6 +564,31 @@ fi
           currentDays = 0;
           currentValid = false;
         }
+      } else if (line.startsWith('OSSL|')) {
+        flush();
+        final parts = line.split('|');
+        if (parts.length >= 6) {
+          final name = parts[1].trim();
+          if (name.isNotEmpty && !certs.any((c) => c.name == name)) {
+            final expiryRaw = parts[2].trim();
+            final days = int.tryParse(parts[3].trim()) ?? 0;
+            final valid = parts[4].trim() == '1';
+            final doms = parts[5]
+                .trim()
+                .split(RegExp(r'\s+'))
+                .where((e) => e.isNotEmpty)
+                .toList();
+            certs.add(
+              LetsEncryptCert(
+                name: name,
+                domains: doms.isNotEmpty ? doms : [name],
+                expiryRaw: expiryRaw,
+                daysRemaining: valid ? days : (days <= 0 ? days : 0),
+                isValid: valid,
+              ),
+            );
+          }
+        }
       }
     }
     flush();
@@ -539,7 +602,9 @@ fi
         alerts.add(
           ModuleAlert(
             key: 'cert:${c.name}',
-            message: 'Certificado SSL "${c.name}" caduca en ${c.daysRemaining}d',
+            message: !c.isValid
+                ? 'Certificado SSL "${c.name}" CADUCADO'
+                : 'Certificado SSL "${c.name}" caduca en ${c.daysRemaining}d',
             isCritical: true,
           ),
         );
@@ -639,9 +704,13 @@ if ! command -v postqueue >/dev/null 2>&1 && [ ! -d /var/vmail ] && ! systemctl 
 fi
 STACK="Postfix / Mail"
 echo "FOUND:$STACK"
-for s in postfix dovecot amavis rspamd opendkim clamav-daemon fail2ban; do
+for s in postfix dovecot amavis rspamd opendkim clamav-daemon; do
   if systemctl list-unit-files "${s}.service" 2>/dev/null | grep -q "$s"; then
-    echo "SVC:$s:$(systemctl is-active $s 2>/dev/null || echo unknown)"
+    ACT=$(systemctl is-active "$s" 2>/dev/null || echo inactive)
+    ENA=$(systemctl is-enabled "$s" 2>/dev/null || echo disabled)
+    if [ "$ACT" = "active" ] || [ "$ENA" = "enabled" ] || [ "$ENA" = "enabled-runtime" ]; then
+      echo "SVC:$s:$ACT"
+    fi
   fi
 done
 QCOUNT=$(mailq 2>/dev/null | grep -c '^[A-Za-z0-9]\{8,\}' || true)

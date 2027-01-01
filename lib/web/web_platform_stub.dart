@@ -11,8 +11,12 @@ void openExternalUrl(String url) {}
 
 /// Conector WebSocket abstracto (en VM devuelve un handle no-op; en Web usa `web.WebSocket`).
 class PlatformWebSocketHandle {
-  const PlatformWebSocketHandle(this.close);
+  const PlatformWebSocketHandle({
+    required this.close,
+    required this.send,
+  });
   final void Function() close;
+  final void Function(String data) send;
 }
 
 PlatformWebSocketHandle? connectPlatformWebSocket(
@@ -23,3 +27,7 @@ PlatformWebSocketHandle? connectPlatformWebSocket(
 }) {
   return null;
 }
+
+/// Registra listeners de ciclo de vida del navegador (`visibilitychange`, `online`).
+/// En VM devuelve un callback no-op.
+void Function() registerBrowserWakeListener(void Function() onWake) => () {};

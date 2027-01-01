@@ -9,7 +9,7 @@ import '../widgets/noc_chrome.dart';
 class AboutCucuSysDialog extends StatelessWidget {
   const AboutCucuSysDialog({super.key, required this.controller});
 
-  static const String appVersion = '1.1.7';
+  static const String appVersion = '1.1.8';
   static const String cucuUrl = 'https://cucusoftware.com/';
   static const String webUrl = 'https://cucusoftware.com/sys/';
   static const String helpUrl = 'https://cucusoftware.com/sys/ayuda';

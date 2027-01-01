@@ -81,13 +81,25 @@ class UnbannedAttacker {
     return list.isNotEmpty && list.every((j) => j == 'nginx-limit-req');
   }
 
-  /// Amenaza accionable (Warning): evita alarmar por 1-4 intentos aislados
-  /// que aún están bajo el umbral de Fail2Ban.
-  bool get isActionableThreat => attempts >= 8 || recentHourAttempts >= 5;
+  /// Umbral mínimo en 24h para alertar por un goteo muy lento sin ráfaga reciente.
+  static const int slowDripWarningThreshold = 20;
 
-  /// Amenaza severa (Critical): nunca marca CRITICAL tráfico solo de rate-limit.
+  /// Amenaza accionable (Warning): evita ruido por intentos leves o goteos
+  /// muy lentos (~1 intento/hora) que Fail2Ban gestiona según su propia ventana.
+  /// Alerta ante ráfaga reciente (`recentHourAttempts >= 5`), actividad
+  /// sostenida activa (`attempts >= 8 && recentHourAttempts >= 3`) o goteo
+  /// persistente elevado (`attempts >= 20` en 24h).
+  bool get isActionableThreat =>
+      recentHourAttempts >= 5 ||
+      (attempts >= 8 && recentHourAttempts >= 3) ||
+      attempts >= slowDripWarningThreshold;
+
+  /// Amenaza severa (Critical): nunca marca CRITICAL tráfico solo de rate-limit
+  /// ni goteos lentos sin ráfaga reciente.
   bool get isSevereThreat =>
-      !isRateLimitOnly && (attempts >= 15 || recentHourAttempts >= 10);
+      !isRateLimitOnly &&
+      (recentHourAttempts >= 10 ||
+          (attempts >= 15 && recentHourAttempts >= 5));
 
   /// Devuelve el prefijo /24 si es IPv4 (ej. `198.51.100.0/24`), o null si es IPv6.
   String? get ipv4Slash24 {

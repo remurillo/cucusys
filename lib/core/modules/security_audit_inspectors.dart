@@ -138,7 +138,7 @@ echo "===END==="
     return parseOutput(res.stdout);
   }
 
-  static bool _isLoopbackAddress(String addr) {
+  static bool _isLoopbackOrPrivateAddress(String addr) {
     var a = addr.trim().toLowerCase();
     if (a.startsWith('[') && a.endsWith(']')) {
       a = a.substring(1, a.length - 1);
@@ -148,9 +148,28 @@ echo "===END==="
       if (iface == 'lo') return true;
       a = a.split('%').first;
     }
+    if (a.startsWith('::ffff:')) {
+      a = a.substring('::ffff:'.length);
+    }
     if (a == '::1' || a == 'localhost') return true;
     if (a.startsWith('127.')) return true;
-    if (a.startsWith('::ffff:127.')) return true;
+    // IPv6 privadas / link-local (ULA fc00::/7, fe80::/10)
+    if (a.startsWith('fe80:') || a.startsWith('fc') || a.startsWith('fd')) {
+      return true;
+    }
+    // IPv4 privadas / LAN / VPN / Docker / Tailscale (RFC1918, RFC6598, link-local)
+    final v4 = a.split('.');
+    if (v4.length == 4) {
+      final o1 = int.tryParse(v4[0]);
+      final o2 = int.tryParse(v4[1]);
+      if (o1 != null && o2 != null) {
+        if (o1 == 10) return true; // 10.0.0.0/8 (LAN / WireGuard)
+        if (o1 == 172 && o2 >= 16 && o2 <= 31) return true; // 172.16.0.0/12 (Docker / LAN)
+        if (o1 == 192 && o2 == 168) return true; // 192.168.0.0/16 (LAN)
+        if (o1 == 100 && o2 >= 64 && o2 <= 127) return true; // 100.64.0.0/10 (Tailscale / CGNAT)
+        if (o1 == 169 && o2 == 254) return true; // 169.254.0.0/16 (link-local)
+      }
+    }
     return false;
   }
 
@@ -215,7 +234,7 @@ echo "===END==="
       final (addr, port) = _splitHostPort(localField);
       if (port == null || port <= 0) continue;
 
-      final isPublic = !_isLoopbackAddress(addr);
+      final isPublic = !_isLoopbackOrPrivateAddress(addr);
       final proc = _extractProcessName(line);
       final dedupeKey = '$proto|$port|${isPublic ? 'pub' : 'loc'}';
       if (!seen.add(dedupeKey)) continue;
@@ -611,9 +630,9 @@ elif [ -r /var/log/secure ]; then
     | sed 's/^/L|/' || true
 fi
 echo "===SSH_WTMP_HISTORY==="
-last -i -F -n 400 2>/dev/null | grep -vE '^(wtmp|reboot|$)' | sed 's/^/W|/' || true
+LC_ALL=C last -i -F -n 400 2>/dev/null | grep -vE '^(wtmp|reboot|$)' | sed 's/^/W|/' || true
 if [ -r /var/log/wtmp.1 ]; then
-  last -i -F -f /var/log/wtmp.1 -n 400 2>/dev/null | grep -vE '^(wtmp|reboot|$)' | sed 's/^/W|/' || true
+  LC_ALL=C last -i -F -f /var/log/wtmp.1 -n 400 2>/dev/null | grep -vE '^(wtmp|reboot|$)' | sed 's/^/W|/' || true
 fi
 if command -v journalctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   journalctl -u 'ssh*' -u 'sshd*' --since "30 days ago" --until "24 hours ago" --no-pager -o cat 2>/dev/null \
@@ -1465,7 +1484,7 @@ port = \$SSH_PORT
 mode = aggressive
 backend = \$SSH_BACKEND
 maxretry = 5
-findtime = 1h
+findtime = 24h
 bantime = 2h
 EOF
 
@@ -1685,10 +1704,10 @@ fail2ban-client status
     if (j == 'sshd') {
       return (
         maxretry: 5,
-        findtime: '1h',
+        findtime: '24h',
         bantime: '2h',
         summary:
-            'SSH: ventana de 1h frena fuerza bruta lenta sin bloquear a administradores legítimos a lo largo del día (baja maxretry a 3 si solo usas claves SSH).',
+            'SSH: ventana de 24h con 5 intentos frena ataques lentos de 1 intento/hora sin autobloquear a administradores (tu IP SSH actual queda protegida en ignoreip; baja maxretry a 3 si solo usas claves SSH).',
         warnLongWindow: false,
       );
     }

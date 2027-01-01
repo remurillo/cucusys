@@ -604,7 +604,7 @@ class CucuSysController extends ChangeNotifier {
       if (m.memUsedPercent >= 95) {
         list.add(
           SystemAlert(
-            key: 'mem:critical',
+            key: 'mem:usage',
             server: s,
             title: 'RAM al ${m.memUsedPercent.toStringAsFixed(0)}%',
             category: 'Memoria',
@@ -614,7 +614,7 @@ class CucuSysController extends ChangeNotifier {
       } else if (m.memUsedPercent >= 88) {
         list.add(
           SystemAlert(
-            key: 'mem:warning',
+            key: 'mem:usage',
             server: s,
             title: 'RAM al ${m.memUsedPercent.toStringAsFixed(0)}%',
             category: 'Memoria',

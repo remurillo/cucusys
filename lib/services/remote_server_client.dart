@@ -272,7 +272,7 @@ class RemoteServerClient {
         .toList();
 
     return RemoteStateSnapshot(
-      serverVersion: (info['version'] as String?) ?? '1.1.7',
+      serverVersion: (info['version'] as String?) ?? '1.1.8',
       role: RemoteServerRole.fromWire(info['role'] as String?),
       uptimeSeconds: (info['uptimeSeconds'] as num?)?.toInt() ?? 0,
       isRefreshingAll: (info['isRefreshingAll'] as bool?) ?? false,
