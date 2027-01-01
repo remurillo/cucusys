@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CucuSys — Validación de instalación y compatibilidad multi-distro (.deb)
-# Verifica dependencias de APT, librerías compartidas (ldd), binario,
+# CucuSys — Validación de instalación y compatibilidad multi-distro (.deb y .rpm)
+# Verifica dependencias (APT / DNF), librerías compartidas (ldd), binario,
 # lanzador .desktop, iconos y licencia GPLv3.
 set -euo pipefail
 
@@ -8,7 +8,7 @@ PKG_PATH="${1:-}"
 DISTRO_LABEL="${DISTRO_LABEL:-$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || echo "Linux")}"
 
 if [[ -z "${PKG_PATH}" || ! -f "${PKG_PATH}" ]]; then
-  echo "Uso: $0 <ruta-al-paquete.deb>" >&2
+  echo "Uso: $0 <ruta-al-paquete.deb|.rpm>" >&2
   exit 1
 fi
 
@@ -29,14 +29,28 @@ record_check() {
   fi
 }
 
+IS_RPM=0
+if [[ "${PKG_PATH}" == *.rpm ]]; then
+  IS_RPM=1
+fi
+
 log_step "1. Instalando paquete $(basename "${PKG_PATH}") en ${DISTRO_LABEL}"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends desktop-file-utils >/dev/null
-if apt-get install -y "${PKG_PATH}"; then
-  record_check "Instalación APT (.deb)" "PASS" "$(basename "${PKG_PATH}")"
+if (( IS_RPM == 1 )); then
+  dnf install -y -q desktop-file-utils >/dev/null
+  if dnf install -y "${PKG_PATH}"; then
+    record_check "Instalación DNF (.rpm)" "PASS" "$(basename "${PKG_PATH}")"
+  else
+    record_check "Instalación DNF (.rpm)" "FAIL" "Error resolviendo dependencias"
+  fi
 else
-  record_check "Instalación APT (.deb)" "FAIL" "Error resolviendo dependencias"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends desktop-file-utils >/dev/null
+  if apt-get install -y "${PKG_PATH}"; then
+    record_check "Instalación APT (.deb)" "PASS" "$(basename "${PKG_PATH}")"
+  else
+    record_check "Instalación APT (.deb)" "FAIL" "Error resolviendo dependencias"
+  fi
 fi
 
 log_step "2. Verificando binario, enlace y librerías compartidas (ldd)"
@@ -88,9 +102,11 @@ else
   record_check "Iconos de aplicación" "FAIL" "faltan iconos en /usr/share/icons"
 fi
 
-# Los contenedores oficiales de Ubuntu/Debian excluyen /usr/share/doc (nodocs),
-# así que verificamos LICENSE directamente en el índice del paquete .deb.
-PKG_FILES="$(dpkg-deb -c "${PKG_PATH}")"
+if (( IS_RPM == 1 )); then
+  PKG_FILES="$(rpm -qlp "${PKG_PATH}")"
+else
+  PKG_FILES="$(dpkg-deb -c "${PKG_PATH}")"
+fi
 if grep -q 'usr/share/doc/cucusys/LICENSE' <<< "${PKG_FILES}"; then
   record_check "Licencia GPLv3" "PASS" "usr/share/doc/cucusys/LICENSE presente en el paquete"
 else

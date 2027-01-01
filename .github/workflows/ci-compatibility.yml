@@ -2,7 +2,7 @@ name: CI & Linux Compatibility
 
 on:
   schedule:
-    # Cada lunes a las 06:30 UTC verifica tests Flutter y compatibilidad del paquete .deb en distros Linux
+    # Cada lunes a las 06:30 UTC verifica tests Flutter y compatibilidad de .deb y .rpm en Ubuntu, Debian y Fedora
     - cron: '30 6 * * 1'
   workflow_dispatch:
   push:
@@ -25,7 +25,9 @@ jobs:
         run: |
           bash -n install.sh
           bash -n packaging/build_deb.sh
+          bash -n packaging/build_rpm.sh
           bash -n packaging/build_server_deb.sh
+          bash -n packaging/build_server_rpm.sh
           bash -n packaging/cucusys-web-domain-helper.sh
           bash -n scripts/test-linux-pkg.sh
 
@@ -42,17 +44,17 @@ jobs:
           flutter test
 
   build-linux-packages:
-    name: Build Linux .deb (Desktop + Server & Web)
+    name: Build Linux Packages (.deb + .rpm, Desktop + Server & Web)
     needs: flutter-tests
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Install Linux Flutter build dependencies
+      - name: Install Linux Flutter & RPM build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+          sudo apt-get install -y -qq clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev rpm
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -60,22 +62,25 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build Desktop and Server+Web .deb packages
+      - name: Build Desktop and Server+Web .deb and .rpm packages
         run: |
           flutter pub get
           flutter build linux --release
-          chmod +x packaging/build_deb.sh packaging/build_server_deb.sh
+          chmod +x packaging/build_deb.sh packaging/build_rpm.sh packaging/build_server_deb.sh packaging/build_server_rpm.sh
           ./packaging/build_deb.sh
+          ./packaging/build_rpm.sh
           ./packaging/build_server_deb.sh --with-web
-          ls -lh dist/cucusys_*.deb dist/cucusys-server_*.deb
+          ./packaging/build_server_rpm.sh
+          ls -lh dist/cucusys_*.deb dist/cucusys-server_*.deb dist/cucusys-*.rpm
 
-      - name: Upload Linux .deb packages for distro matrix
+      - name: Upload Linux packages for distro matrix
         uses: actions/upload-artifact@v4
         with:
-          name: cucusys-linux-debs
+          name: cucusys-linux-pkgs
           path: |
             dist/cucusys_*.deb
             dist/cucusys-server_*.deb
+            dist/cucusys-*.rpm
           if-no-files-found: error
           retention-days: 1
 
@@ -90,15 +95,27 @@ jobs:
         include:
           - label: Debian 13 (Trixie)
             image: debian:13
+            pkg_type: deb
             canary: false
           - label: Ubuntu 24.04 LTS (Noble)
             image: ubuntu:24.04
+            pkg_type: deb
             canary: false
           - label: Ubuntu 26.04 LTS (Resolute)
             image: ubuntu:26.04
+            pkg_type: deb
+            canary: false
+          - label: Fedora 41
+            image: fedora:41
+            pkg_type: rpm
+            canary: false
+          - label: Fedora 42
+            image: fedora:42
+            pkg_type: rpm
             canary: false
           - label: Debian Testing (Canary)
             image: debian:testing
+            pkg_type: deb
             canary: true
 
     container:
@@ -108,29 +125,43 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Download built .deb packages
+      - name: Download built Linux packages
         uses: actions/download-artifact@v4
         with:
-          name: cucusys-linux-debs
+          name: cucusys-linux-pkgs
           path: /tmp/cucusys-pkgs
 
-      - name: Verify Desktop .deb installation and runtime libraries
+      - name: Verify Desktop package installation and runtime libraries
         env:
           DISTRO_LABEL: ${{ matrix.label }}
+          PKG_TYPE: ${{ matrix.pkg_type }}
         run: |
-          PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys_*.deb' | head -n 1)"
+          if [ "${PKG_TYPE}" = "rpm" ]; then
+            PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys-[0-9]*.rpm' | head -n 1)"
+          else
+            PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys_*.deb' | head -n 1)"
+          fi
           test -n "${PKG}"
           bash ./scripts/test-linux-pkg.sh "${PKG}"
 
-      - name: Verify Server+Web .deb installation, sudoers and CLI
+      - name: Verify Server+Web package installation, sudoers and CLI
+        env:
+          PKG_TYPE: ${{ matrix.pkg_type }}
         run: |
-          SRV_PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys-server_*.deb' | head -n 1)"
-          test -n "${SRV_PKG}"
-          DEBIAN_FRONTEND=noninteractive CUCUSYS_SKIP_AUTO_INIT=1 apt-get install -y -qq "${SRV_PKG}"
+          if [ "${PKG_TYPE}" = "rpm" ]; then
+            SRV_PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys-server-*.rpm' | head -n 1)"
+            test -n "${SRV_PKG}"
+            CUCUSYS_SKIP_AUTO_INIT=1 dnf install -y -q "${SRV_PKG}"
+            test -f /usr/lib/systemd/system/cucusys-server.service
+          else
+            SRV_PKG="$(find /tmp/cucusys-pkgs -maxdepth 2 -name 'cucusys-server_*.deb' | head -n 1)"
+            test -n "${SRV_PKG}"
+            DEBIAN_FRONTEND=noninteractive CUCUSYS_SKIP_AUTO_INIT=1 apt-get install -y -qq "${SRV_PKG}"
+            test -f /lib/systemd/system/cucusys-server.service
+          fi
           test -x /usr/bin/cucusys-server
           test -x /usr/lib/cucusys-server/cucusys-web-domain-helper
           test -f /usr/share/cucusys-server/web/index.html
-          test -f /lib/systemd/system/cucusys-server.service
           if ldd /usr/bin/cucusys-server | grep -q 'not found'; then
             echo "Missing shared library for cucusys-server:"
             ldd /usr/bin/cucusys-server

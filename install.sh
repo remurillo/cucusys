@@ -126,15 +126,48 @@ require_root() {
   fi
 }
 
+detect_pkg_mgr() {
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  elif command -v yum >/dev/null 2>&1; then
+    echo "yum"
+  else
+    echo "unsupported"
+  fi
+}
+
 detect_arch() {
-  if command -v dpkg >/dev/null 2>&1; then
+  local pkg_mgr="${1:-apt}"
+  if [ "$pkg_mgr" = "apt" ] && command -v dpkg >/dev/null 2>&1; then
     dpkg --print-architecture
   else
     case "$(uname -m)" in
-      x86_64) echo "amd64" ;;
-      aarch64|arm64) echo "arm64" ;;
+      x86_64) [ "$pkg_mgr" = "apt" ] && echo "amd64" || echo "x86_64" ;;
+      aarch64|arm64) [ "$pkg_mgr" = "apt" ] && echo "arm64" || echo "aarch64" ;;
       *) uname -m ;;
     esac
+  fi
+}
+
+pkg_install_file() {
+  local pkg_mgr="$1"
+  local pkg_file="$2"
+  if [ "$pkg_mgr" = "apt" ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$pkg_file"
+  else
+    "$pkg_mgr" install -y "$pkg_file"
+  fi
+}
+
+pkg_installed_version() {
+  local pkg_mgr="$1"
+  local pkg_name="$2"
+  if [ "$pkg_mgr" = "apt" ]; then
+    dpkg-query -W -f='${Version}' "$pkg_name" 2>/dev/null || echo 'actualizada'
+  else
+    rpm -q --qf '%{VERSION}' "$pkg_name" 2>/dev/null || echo 'actualizada'
   fi
 }
 
@@ -161,6 +194,9 @@ resolve_or_download_deb() {
   local pkg_prefix="$1" # cucusys-server | cucusys
   local arch="$2"
   local tmp_dir="$3"
+  local pkg_mgr="${4:-apt}"
+  local ext="deb"
+  [ "$pkg_mgr" != "apt" ] && ext="rpm"
 
   if [ -n "$DEB_PATH" ]; then
     if [ ! -f "$DEB_PATH" ]; then
@@ -181,19 +217,27 @@ resolve_or_download_deb() {
   local script_dir=""
   if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local local_deb
-    local_deb="$(ls -1t "$script_dir/dist/${pkg_prefix}_"*"_${arch}.deb" 2>/dev/null | head -n1 || true)"
-    if [ -n "$local_deb" ] && [ -f "$local_deb" ]; then
-      log_info "Usando paquete local detectado: $local_deb" >&2
-      printf '%s' "$local_deb"
+    local local_pkg=""
+    if [ "$ext" = "rpm" ]; then
+      local_pkg="$(ls -1t "$script_dir/dist/${pkg_prefix}-"[0-9]*"-${arch}.rpm" "$script_dir/dist/${pkg_prefix}-"[0-9]*".${arch}.rpm" 2>/dev/null | head -n1 || true)"
+    else
+      local_pkg="$(ls -1t "$script_dir/dist/${pkg_prefix}_"*"_${arch}.deb" 2>/dev/null | head -n1 || true)"
+    fi
+    if [ -n "$local_pkg" ] && [ -f "$local_pkg" ]; then
+      log_info "Usando paquete local detectado: $local_pkg" >&2
+      printf '%s' "$local_pkg"
       return 0
     fi
   fi
 
   if ! command -v curl >/dev/null 2>&1; then
     log_info "Instalando curl..." >&2
-    apt-get update -qq >&2
-    apt-get install -y -qq curl ca-certificates >&2
+    if [ "$pkg_mgr" = "apt" ]; then
+      apt-get update -qq >&2
+      apt-get install -y -qq curl ca-certificates >&2
+    else
+      "$pkg_mgr" install -y -q curl ca-certificates >&2
+    fi
   fi
 
   # 1. Repositorio oficial CucuSoftware (https://repo.cucusoftware.com/sys/app/latest.json)
@@ -205,7 +249,9 @@ resolve_or_download_deb() {
       if [ "$pkg_prefix" = "cucusys" ]; then
         key_name="desktop"
       fi
-      # Extraer bloque del paquete deseado (name y sha256)
+      local manifest_key="${key_name}_${arch}"
+      [ "$ext" = "rpm" ] && manifest_key="${key_name}_rpm_${arch}"
+
       local pkg_file=""
       local pkg_sha=""
       if command -v python3 >/dev/null 2>&1; then
@@ -213,16 +259,20 @@ resolve_or_download_deb() {
           printf '%s' "$manifest_json" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-arch = sys.argv[1]
-key = sys.argv[2]
-p = d.get("packages", {}).get(f"{key}_{arch}") or d.get("packages", {}).get(key) or {}
+mkey = sys.argv[1]
+fallback = sys.argv[2]
+p = d.get("packages", {}).get(mkey) or d.get("packages", {}).get(fallback) or {}
 print(p.get("file", ""), p.get("sha256", ""))
-' "$arch" "$key_name" 2>/dev/null || true
+' "$manifest_key" "$key_name" 2>/dev/null || true
         ) || true
       else
-        pkg_file="$(printf '%s' "$manifest_json" | grep -oE "\"${pkg_prefix}_[^\"]+_${arch}\\.deb\"" | tr -d '"' | head -n1 || true)"
+        if [ "$ext" = "rpm" ]; then
+          pkg_file="$(printf '%s' "$manifest_json" | grep -oE "\"${pkg_prefix}-[0-9][^\"]+\\.${arch}\\.rpm\"" | tr -d '"' | head -n1 || true)"
+        else
+          pkg_file="$(printf '%s' "$manifest_json" | grep -oE "\"${pkg_prefix}_[^\"]+_${arch}\\.deb\"" | tr -d '"' | head -n1 || true)"
+        fi
         if [ -n "$pkg_file" ]; then
-          pkg_sha="$(printf '%s' "$manifest_json" | grep -A3 -F "\"$pkg_file\"" | grep -oE '"sha256":[[:space:]]*"[a-f0-9]{64}"' | head -n1 | cut -d'"' -f4 || true)"
+          pkg_sha="$(printf '%s' "$manifest_json" | grep -A4 -F "\"$pkg_file\"" | grep -oE '"sha256":[[:space:]]*"[a-f0-9]{64}"' | head -n1 | cut -d'"' -f4 || true)"
         fi
       fi
 
@@ -261,8 +311,12 @@ print(p.get("file", ""), p.get("sha256", ""))
   local release_json
   if ! release_json="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$api_url" 2>/dev/null)"; then
     log_err "No se pudo descargar el paquete desde repo.cucusoftware.com ni desde ${api_url}."
-    log_err "Puedes pasar un .deb local con: sudo bash install.sh --${MODE} --deb ./dist/${pkg_prefix}_1.1.7_${arch}.deb"
     exit 1
+  fi
+
+  local pattern="/${pkg_prefix}_[^/]+_${arch}\.deb$"
+  if [ "$ext" = "rpm" ]; then
+    pattern="/${pkg_prefix}-[0-9][^/]+\.${arch}\.rpm$"
   fi
 
   local download_url
@@ -270,12 +324,12 @@ print(p.get("file", ""), p.get("sha256", ""))
     printf '%s' "$release_json" \
       | grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' \
       | cut -d'"' -f4 \
-      | grep -E "/${pkg_prefix}_[^/]+_${arch}\.deb$" \
+      | grep -E "$pattern" \
       | head -n1 || true
   )"
 
   if [ -z "$download_url" ]; then
-    log_err "No se encontró ningún activo ${pkg_prefix}_*_${arch}.deb en la release."
+    log_err "No se encontró ningún activo .${ext} (${arch}) de ${pkg_prefix} en la release."
     exit 1
   fi
 
@@ -292,8 +346,14 @@ configure_nginx_proxy() {
 
   if ! command -v nginx >/dev/null 2>&1; then
     log_info "Instalando Nginx..."
-    apt-get update -qq || return 1
-    apt-get install -y -qq nginx || return 1
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get update -qq || return 1
+      apt-get install -y -qq nginx || return 1
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q nginx || return 1
+    else
+      return 1
+    fi
   fi
 
   local listen_v6=""
@@ -351,7 +411,11 @@ EOF
 
   if ! command -v certbot >/dev/null 2>&1; then
     log_info "Instalando Certbot (Let's Encrypt)..."
-    apt-get install -y -qq certbot python3-certbot-nginx || true
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y -qq certbot python3-certbot-nginx || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q certbot python3-certbot-nginx || true
+    fi
   fi
 
   if command -v certbot >/dev/null 2>&1; then
@@ -377,6 +441,7 @@ EOF
 install_server() {
   local arch="$1"
   local tmp_dir="$2"
+  local pkg_mgr="$3"
 
   echo ""
   printf "%b=== Instalador de CucuSys Server (Daemon 24/7 + API + Web) ===%b\n\n" "$COLOR_BOLD" "$COLOR_RESET"
@@ -387,14 +452,14 @@ install_server() {
   fi
 
   local deb_file
-  deb_file="$(resolve_or_download_deb "cucusys-server" "$arch" "$tmp_dir")"
+  deb_file="$(resolve_or_download_deb "cucusys-server" "$arch" "$tmp_dir" "$pkg_mgr")"
   chmod 644 "$deb_file" 2>/dev/null || true
 
   if [ "$is_existing" -eq 1 ] && [ "$RECONFIGURE" -eq 0 ] && [ -z "$DOMAIN" ] && [ -z "$BIND_ADDR" ] && [ -z "$ALLOW_IPS" ]; then
     log_info "Instalación previa detectada: actualizando paquete sin sobrescribir tu configuración..."
-    CUCUSYS_SKIP_AUTO_INIT=1 DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb_file"
+    CUCUSYS_SKIP_AUTO_INIT=1 pkg_install_file "$pkg_mgr" "$deb_file"
     local installed_ver
-    installed_ver="$(dpkg-query -W -f='${Version}' cucusys-server 2>/dev/null || echo 'actualizada')"
+    installed_ver="$(pkg_installed_version "$pkg_mgr" cucusys-server)"
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
       systemctl daemon-reload
       systemctl restart cucusys-server.service
@@ -425,7 +490,7 @@ install_server() {
   fi
 
   log_info "Instalando paquete cucusys-server..."
-  CUCUSYS_SKIP_AUTO_INIT=1 DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb_file"
+  CUCUSYS_SKIP_AUTO_INIT=1 pkg_install_file "$pkg_mgr" "$deb_file"
   log_ok "Paquete cucusys-server instalado."
 
   # 1. Preguntar modo de acceso si no se pasó --domain ni --bind
@@ -704,16 +769,17 @@ EOF
 install_desktop() {
   local arch="$1"
   local tmp_dir="$2"
+  local pkg_mgr="$3"
 
   echo ""
   printf "%b=== Instalador de CucuSys Desktop (Linux) ===%b\n\n" "$COLOR_BOLD" "$COLOR_RESET"
 
   local deb_file
-  deb_file="$(resolve_or_download_deb "cucusys" "$arch" "$tmp_dir")"
+  deb_file="$(resolve_or_download_deb "cucusys" "$arch" "$tmp_dir" "$pkg_mgr")"
   chmod 644 "$deb_file" 2>/dev/null || true
 
   log_info "Instalando paquete cucusys (escritorio)..."
-  DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb_file"
+  pkg_install_file "$pkg_mgr" "$deb_file"
   log_ok "CucuSys Desktop instalado correctamente."
   echo ""
   echo "  Puedes abrirlo desde el menú de aplicaciones o ejecutando: cucusys"
@@ -721,6 +787,21 @@ install_desktop() {
 
 main() {
   require_root
+
+  local pretty="Linux"
+  if [ -r /etc/os-release ]; then
+    pretty="$(. /etc/os-release && echo "${PRETTY_NAME:-$NAME}")"
+  fi
+  log_info "Sistema detectado: ${pretty} ($(uname -m))"
+
+  local pkg_mgr
+  pkg_mgr="$(detect_pkg_mgr)"
+  if [ "$pkg_mgr" = "unsupported" ]; then
+    log_err "Esta distribución no usa apt ni dnf/yum."
+    log_err "CucuSys ofrece paquetes oficiales .deb (Ubuntu/Debian) y .rpm (Fedora/RHEL) de 64 bits."
+    log_err "Código fuente y compilación: https://github.com/remurillo/cucusys"
+    exit 1
+  fi
 
   if [ -z "$MODE" ]; then
     if [ "$NON_INTERACTIVE" -eq 0 ] && [ -r /dev/tty ]; then
@@ -742,16 +823,21 @@ main() {
   fi
 
   local arch
-  arch="$(detect_arch)"
+  arch="$(detect_arch "$pkg_mgr")"
+  if [ "$arch" != "amd64" ] && [ "$arch" != "x86_64" ]; then
+    log_err "Arquitectura detectada: ${arch}. Los paquetes oficiales actuales están compilados para 64 bits (amd64 / x86_64)."
+    exit 1
+  fi
+
   local tmp_dir
   tmp_dir="$(mktemp -d)"
   chmod 755 "$tmp_dir"
   trap 'rm -rf "${tmp_dir:-}"' EXIT
 
   if [ "$MODE" = "server" ]; then
-    install_server "$arch" "$tmp_dir"
+    install_server "$arch" "$tmp_dir" "$pkg_mgr"
   else
-    install_desktop "$arch" "$tmp_dir"
+    install_desktop "$arch" "$tmp_dir" "$pkg_mgr"
   fi
 }
 

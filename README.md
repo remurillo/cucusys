@@ -6,13 +6,13 @@
 
 <p align="center">
   <strong>Consola Open Source modular NOC para administrar y monitorizar servidores Linux por SSH/SFTP</strong><br />
-  <em>Ubuntu y Debian — topología en vivo, módulos acoplables, alertas reconocibles, SFTP y bóveda local cifrada AES-256-GCM, sin agentes remotos.</em>
+  <em>Ubuntu, Debian y Fedora — topología en vivo, módulos acoplables, alertas reconocibles, SFTP y bóveda local cifrada AES-256-GCM, sin agentes remotos.</em>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GNU%20GPLv3-10b981.svg" alt="Licencia: GNU GPLv3" /></a>
   <a href="https://cucusoftware.com/sys/"><img src="https://img.shields.io/badge/Web-cucusoftware.com%2Fsys-38bdf8.svg" alt="Web oficial" /></a>
-  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%7C%20Debian%20(.deb)-02569B.svg" alt="Linux: Ubuntu y Debian (.deb)" />
+  <img src="https://img.shields.io/badge/Linux-Ubuntu%20%7C%20Debian%20%7C%20Fedora%20(.deb%20%7C%20.rpm)-02569B.svg" alt="Linux: Ubuntu, Debian y Fedora (.deb | .rpm)" />
   <img src="https://img.shields.io/badge/Stack-Flutter%20%2B%20Dart%20%2B%20SSH%2FSFTP-0f172a.svg" alt="Flutter + Dart + SSH/SFTP" />
   <a href="https://github.com/remurillo/cucusys/actions/workflows/ci-compatibility.yml"><img src="https://github.com/remurillo/cucusys/actions/workflows/ci-compatibility.yml/badge.svg" alt="CI & Linux Compatibility" /></a>
 </p>
